@@ -108,6 +108,12 @@ pub const SCREEN_ID_TEMPLATE_MANAGER: u16 = 0x4246u16
 /// Local screen ID for the mod configuration screen (`OPEN_CONFIG`).
 pub const SCREEN_ID_CONFIG: u16 = 0x4247u16
 
+/// Retained `Gpu.block_scene_*` handle for the in-world Copy/Cut paste ghost preview.
+pub const SCENE_ID_WORLD_PASTE: u32 = 1u32
+
+/// Retained `Gpu.block_scene_*` handle for the Template Manager 3D GUI preview.
+pub const SCENE_ID_TM_PREVIEW: u32 = 2u32
+
 /// Player offhand slot index in Marrow's 42-slot inventory mirror.
 pub const SLOT_OFFHAND: u16 = 40u16
 
@@ -435,7 +441,7 @@ pub fn state_pos_vec_clone(xs: [StatePos]) -> Vec<StatePos> {
 pub struct TagPos {
     /// Relative block coordinate within a cut/redprint structure.
     pub pos: BlockPos
-    /// Raw canonical NBT bytes (populated once `GAP-BG2-01` core BE NBT opcodes land).
+    /// Raw uncompressed named-root binary NBT bytes (including components) from `WorldRead.block_entity_nbt`.
     pub nbt_bytes: Vec<u8>
 }
 
@@ -1097,7 +1103,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         ),
     )
     let rb_ex: content.BlockExtras = content.block_extras_default()
-    rb_ex.flags = content.MBLX_PROPAGATES_SKYLIGHT
+    rb_ex.flags = content.MBLX_PROPAGATES_SKYLIGHT | content.MBLX_FULL_SHADE_BRIGHTNESS
     rb_ex.push_reaction = content.PUSH_IMMOVEABLE
     let _ = pack.set_block_extras(MOD_ID, BLK_RENDER_BLOCK, rb_ex)
 

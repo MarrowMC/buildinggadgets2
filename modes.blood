@@ -519,6 +519,9 @@ pub fn is_mode_pos_valid(
             return false
         }
     }
+    if set_state_id != 0u32 && !state_can_survive_at(pctx.dim, wp, set_state_id) {
+        return false
+    }
     let old_id: u32 = marrow.WorldRead.get_block(pctx.dim, wp.x, wp.y, wp.z)
     if is_exchanging {
         if cat.is_air(old_id) { return false }
@@ -738,6 +741,38 @@ pub fn rotate_structure_cw90(list: [StatePos], tags: [TagPos]) -> (Vec<StatePos>
             state: rotate_state_name_cw90(list[i].state),
             pos: rotate_pos_cw90(list[i].pos),
         })
+        i += 1u64
+    }
+    let out_t: Vec<TagPos> = Vec.with_capacity<TagPos>(tags.len())
+    let j: u64 = 0u64
+    while j < tags.len() {
+        let cloned: TagPos = tag_pos_clone(tags[j])
+        cloned.pos = rotate_pos_cw90(cloned.pos)
+        out_t.push(move cloned)
+        j += 1u64
+    }
+    (move out_s, move out_t)
+}
+/// Rotates a `StatePos` list and its `TagPos` list 90 degrees clockwise around Y using
+/// `WorldRead.block_state_transform` (handles all vanilla and modded `BlockState.rotate` overrides).
+pub fn rotate_structure_cw90_live(
+    mut cat: BlockCatalog,
+    list: [StatePos],
+    tags: [TagPos],
+) -> (Vec<StatePos>, Vec<TagPos>) needs { marrow.WorldRead } {
+    let out_s: Vec<StatePos> = Vec.with_capacity<StatePos>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        let st: str = list[i].state.clone()
+        let rot_st: str = if is_air_name(st) {
+            st
+        } else if cat.state_id(st) is .Some(sid) {
+            let rsid: u32 = marrow.WorldRead.block_state_transform(sid, marrow.BLOCK_ROT_CW_90, marrow.BLOCK_MIRROR_NONE)
+            if rsid != 0u32 { cat.state_name(rsid) } else { st }
+        } else {
+            st
+        }
+        out_s.push(StatePos { state: move rot_st, pos: rotate_pos_cw90(list[i].pos) })
         i += 1u64
     }
     let out_t: Vec<TagPos> = Vec.with_capacity<TagPos>(tags.len())

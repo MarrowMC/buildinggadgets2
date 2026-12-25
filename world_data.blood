@@ -24,8 +24,8 @@ priv const MAX_SAVE_ENTRIES: u64 = 65_536u64
 /// Hard cap on a single persisted `MCP1` slot payload (`64 KiB`).
 priv const MAX_SLOT_MCP1_BYTES: u64 = 65_536u64
 
-/// Hard cap on a single persisted `TagPos` NBT payload (`256 KiB`).
-priv const MAX_TE_NBT_BYTES: u64 = 262_144u64
+/// Hard cap on a single persisted `TagPos` NBT payload (`2 MiB`, matches `marrow.BE_NBT_MAX_BYTES`).
+priv const MAX_TE_NBT_BYTES: u64 = 2_097_152u64
 
 /// One persisted item stack inside a `TemplateManager` slot (or cursor).
 pub struct SavedStack {
@@ -145,7 +145,7 @@ pub struct RenderBlockState {
     pub source_state: str
     /// Final block-state string (`minecraft:air` when removing).
     pub target_state: str
-    /// Optional serialized block-entity NBT to restore on finalize (`GAP-BG2-01`).
+    /// Optional serialized block-entity NBT to restore on finalize via `set_block_entity_nbt`.
     pub te_nbt: Vec<u8>
 }
 
@@ -269,15 +269,19 @@ pub struct BuildJob {
     pub started_creative: bool
     /// Whether the Exchanging Gadget carried Silk Touch when the job was submitted.
     pub has_silk_touch: bool
-    /// Snapshotted gadget inventory slot (`0..=8` or `40`) for `drop_block_loot`.
+    /// Snapshotted gadget inventory slot (`0..=8` or `40`).
     pub tool_slot: u16
+    /// Snapshotted gadget item hash for `WorldWrite.roll_block_loot`.
+    pub tool_item_hash: u64
+    /// Snapshotted gadget `meta_id` (enchantments) for `WorldWrite.roll_block_loot`.
+    pub tool_meta_id: u32
     /// Whether `bound_pos` is active.
     pub has_bound: bool
     /// Bound inventory position.
     pub bound_pos: DimPos
     /// Bound inventory face (`0..=5` or `DIR_NONE`).
     pub bind_dir: u8
-    /// Number of block entities skipped during `Cut` (while `GAP-BG2-01` is open).
+    /// Number of operator-only or oversized block entities skipped during `Cut`.
     pub skipped_be_count: u32
     /// Positions already retried once (for dependent blocks like torches).
     pub retried: Set<BlockPos>

@@ -46,8 +46,8 @@ priv const COL_ROW_HOVER: u32 = 0xFFFF_FF24u32
 /// Alternating subtle row tint inside recessed list wells.
 priv const COL_ROW_ALT: u32 = 0x0000_0028u32
 
-/// Maximum voxels projected inside the Template Manager's interactive preview well.
-priv const MAX_GUI_PREVIEW_VOXELS: u64 = 512u64
+/// Chunk size used when reading large clipboard payloads via `Ui.get_clipboard` (`256 KiB`).
+priv const CLIPBOARD_READ_CHUNK: u64 = 262_144u64
 
 /// One aggregated row in the Material List / Template Manager materials tab.
 pub struct MaterialEntry {
@@ -135,9 +135,9 @@ pub struct ClientState {
     pub tm_yaw: f32
     /// Template Manager 3D preview pitch (degrees).
     pub tm_pitch: f32
-    /// Template Manager 3D preview pan X (GUI px).
+    /// Template Manager 3D preview pan X (view-space blocks).
     pub tm_pan_x: f32
-    /// Template Manager 3D preview pan Y (GUI px).
+    /// Template Manager 3D preview pan Y (view-space blocks).
     pub tm_pan_y: f32
     /// Template Manager 3D preview zoom multiplier.
     pub tm_zoom: f32
@@ -153,6 +153,8 @@ pub struct ClientState {
     pub text_focused: bool
     /// Monotonic client tick counter.
     pub tick: u64
+    /// Monotonic sequence counter for client-originated `SendPasteChunk` transfer UUIDs.
+    pub paste_seq: u64
 }
 
 /// Returns an empty `TmSlotSnapshot`.
@@ -211,6 +213,7 @@ pub fn ClientState.new() -> ClientState {
         cfg_texts: ["32", "500000", "50", "500000", "100", "5000000", "50", "1000000", "50", "2000000", "50"],
         text_focused: false,
         tick: 0u64,
+        paste_seq: 0u64,
     }
 }
 
@@ -229,6 +232,7 @@ pub fn ClientState.reset_session(mut cs: ClientState) {
     cs.pending_copy_req = .None
     cs.render_blocks = Map.new<DimPos, ClientRenderBlock>()
     cs.render_scratch.clear()
+    cs.render_scratch.reset_scenes()
     cs.tm_snap = empty_tm_snap()
     cs.tm_name_text = ""
     cs.tm_status = ""
@@ -1040,7 +1044,11 @@ priv fn draw_radial_screen(
         }
         if icon_button("bg2.set.cut", "textures/gui/setting/cut.png", 15.0f32, "Ct",
             cut_tip, cs.cut_confirm_armed, marrow.rect(sx + 4.0f32 * (bsz + gap), row_y, bsz, bsz), mut hover_tip) {
-            if !uuid_is_nil(gd.copy_uuid) && !cs.cut_confirm_armed {
+            let has_stored_cut: bool = !uuid_is_nil(gd.copy_uuid) && match cs.copy_cache.get_view(gd.uuid) {
+                .Some(ce) => !ce.blocks.is_empty(),
+                .None => true,
+            }
+            if has_stored_cut && !cs.cut_confirm_armed {
                 cs.cut_confirm_armed = true
                 play_beep(0.6f32)
                 let _ = marrow.Ui.add_client_message(
@@ -1395,30 +1403,83 @@ priv fn draw_materials_screen(
 // Screen 6: Template Manager GUI (100% clean-room)
 // ---------------------------------------------------------------------------
 
-@derive(Copy)
-priv struct ProjVoxel {
-    priv depth: f32
-    priv sx: f32
-    priv sy: f32
-    priv sz: f32
-    priv top_col: u32
-    priv side_col: u32
-    priv front_col: u32
+/// Reads the full OS clipboard as UTF-8 (up to `CLIPBOARD_LARGE_MAX_BYTES = 2 MiB`) via chunked `Ui.get_clipboard`.
+/// Returns `.Err(CLIPBOARD_ERR_DENIED)` or `.Err(CLIPBOARD_ERR_TOO_LARGE)` on failure (or `-3` on invalid UTF-8).
+pub fn read_clipboard_large() -> Result<str, i64> needs { marrow.Ui } {
+    let probe: [u8; 0] = []
+    let total0: i64 = marrow.Ui.get_clipboard(0u32, mut probe)
+    if total0 < 0i64 { return .Err(total0) }
+    if total0 == 0i64 { return .Ok("") }
+    if total0.to_u64() > marrow.CLIPBOARD_LARGE_MAX_BYTES {
+        return .Err(marrow.CLIPBOARD_ERR_TOO_LARGE)
+    }
+    let tlen: u64 = total0.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(tlen, 0u8)
+    let off: u64 = 0u64
+    let retried: bool = false
+    while off < tlen {
+        let rem: u64 = tlen - off
+        let step: u64 = if rem < CLIPBOARD_READ_CHUNK { rem } else { CLIPBOARD_READ_CHUNK }
+        let bm: [u8] = buf.view_of_mut()
+        let got: i64 = marrow.Ui.get_clipboard(off.to_u32(), mut bm[off..(off + step)])
+        if got < 0i64 { return .Err(got) }
+        if got.to_u64() != tlen {
+            // Clipboard changed between the size probe and offset-0 snapshot; retry once.
+            if off == 0u64 && !retried && got.to_u64() <= marrow.CLIPBOARD_LARGE_MAX_BYTES {
+                if got == 0i64 { return .Ok("") }
+                retried = true
+                tlen = got.to_u64()
+                buf = Vec.filled<u8>(tlen, 0u8)
+                continue
+            }
+            return .Err(marrow.CLIPBOARD_ERR_DENIED)
+        }
+        off += step
+    }
+    if !std.bytes.is_valid_utf8(buf.view_of()) {
+        return .Err(-3i64)
+    }
+    .Ok(std.text.from_utf8_slice(buf.view_of()) ?? "")
 }
 
-/// Draws an interactive orbit/pan/zoom 3D-projected voxel preview inside `r`
-/// (full textured `BlockStateModel` `PictureInPictureRenderer` preview awaits `GAP-BG2-03`).
-priv fn draw_tm_voxel_preview(
+/// Draws an interactive orbit/pan/zoom textured `BlockStateModel` 3D preview inside `r`
+/// using retained `SCENE_ID_TM_PREVIEW` and `Ui.block_scene` (`PictureInPictureRenderer`).
+priv fn draw_tm_scene_preview(
     mut cs: ClientState,
     mut cat: BlockCatalog,
-    blocks: [StatePos],
+    pv_u: Uuid128,
     r: marrow.Rect,
     mx: f32,
     my: f32,
     buttons: u32,
     scroll_delta: f32,
-) needs { marrow.Ui, marrow.WorldRead } {
+) needs { marrow.Ui, marrow.Gpu, marrow.WorldRead } {
     fill_rect(r, COL_PREVIEW_BG)
+
+    let prev_key: Uuid128 = cs.render_scratch.tm_scene_key
+    let rs: RenderScratch = std.mem.replace<RenderScratch>(mut cs.render_scratch, RenderScratch.new())
+    let ready: bool = match cs.copy_cache.get_view(pv_u) {
+        .Some(ce) => ensure_tm_preview_scene(mut rs, mut cat, pv_u, ce.rev, ce.blocks.view_of()),
+        .None => {
+            let empty: [StatePos; 0] = []
+            ensure_tm_preview_scene(mut rs, mut cat, UUID_NIL, UUID_NIL, empty)
+        },
+    }
+    let span: [i32; 3] = rs.tm_scene_span
+    cs.render_scratch = move rs
+
+    if prev_key != pv_u && !uuid_is_nil(pv_u) {
+        cs.tm_pan_x = 0.0f32
+        cs.tm_pan_y = 0.0f32
+        cs.tm_zoom = 1.0f32
+    }
+
+    let sx: f32 = if span[0u64] < 1i32 { 1.0f32 } else { span[0u64].to_f32() }
+    let sy: f32 = if span[1u64] < 1i32 { 1.0f32 } else { span[1u64].to_f32() }
+    let sz: f32 = if span[2u64] < 1i32 { 1.0f32 } else { span[2u64].to_f32() }
+    let max_span: f32 = if sx >= sy && sx >= sz { sx } else if sy >= sz { sy } else { sz }
+    let min_dim: f32 = if r.w < r.h { r.w } else { r.h }
+
     let inside: bool = mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
     let lmb: bool = (buttons & 1u32) != 0u32
     let rmb: bool = (buttons & 2u32) != 0u32
@@ -1438,98 +1499,144 @@ priv fn draw_tm_voxel_preview(
                 else if cs.tm_pitch + dy * 1.0f32 > 85.0f32 { 85.0f32 }
                 else { cs.tm_pitch + dy * 1.0f32 }
         } else {
-            cs.tm_pan_x += dx
-            cs.tm_pan_y += dy
+            let denom: f32 = if min_dim < 1.0f32 { 1.0f32 } else { min_dim }
+            let px_to_blk: f32 = (max_span / denom) / cs.tm_zoom * 1.4f32
+            cs.tm_pan_x += dx * px_to_blk
+            cs.tm_pan_y -= dy * px_to_blk
         }
     }
     if inside && scroll_delta != 0.0f32 {
         let z: f32 = cs.tm_zoom * (if scroll_delta > 0.0f32 { 1.15f32 } else { 0.87f32 })
-        cs.tm_zoom = if z < 0.35f32 { 0.35f32 } else if z > 4.0f32 { 4.0f32 } else { z }
+        cs.tm_zoom = if z < 0.25f32 { 0.25f32 } else if z > 8.0f32 { 8.0f32 } else { z }
     }
 
     marrow.Ui.push_clip(r)
-    // Count non-air and compute bounds.
-    let non_air: Vec<u64> = Vec.new<u64>()
-    let i: u64 = 0u64
-    while i < blocks.len() && non_air.len() < MAX_GUI_PREVIEW_VOXELS {
-        if !is_air_name(blocks[i].state) { non_air.push(i) }
-        i += 1u64
-    }
-    if non_air.is_empty() {
+    if !ready {
         draw_centered_text("bg2.tm.pv.empty", "No template", r.x + r.w * 0.5f32, r.y + r.h * 0.5f32 - 4.0f32, 0x8080_80FFu32, true)
         marrow.Ui.pop_clip()
         return
     }
-    let bx: IntBox = bounds_of_state_pos(blocks)
-    let cx_w: f64 = (bx.min_x + bx.max_x).to_f64() * 0.5f64
-    let cy_w: f64 = (bx.min_y + bx.max_y).to_f64() * 0.5f64
-    let cz_w: f64 = (bx.min_z + bx.max_z).to_f64() * 0.5f64
-    let span_x: f32 = (bx.max_x - bx.min_x + 1i32).to_f32()
-    let span_y: f32 = (bx.max_y - bx.min_y + 1i32).to_f32()
-    let span_z: f32 = (bx.max_z - bx.min_z + 1i32).to_f32()
-    let max_span: f32 = if span_x >= span_y && span_x >= span_z { span_x } else if span_y >= span_z { span_y } else { span_z }
-    let min_dim: f32 = if r.w < r.h { r.w } else { r.h }
-    let scale: f32 = (min_dim * 0.52f32 / (if max_span < 1.0f32 { 1.0f32 } else { max_span })) * cs.tm_zoom
-    let cell: f32 = if scale < 3.0f32 { 3.0f32 } else if scale > 28.0f32 { 28.0f32 } else { scale }
-
-    let d2r: f64 = 0.017453292519943295f64
-    let cyaw: f64 = std.f64.cos(cs.tm_yaw.to_f64() * d2r)
-    let syaw: f64 = std.f64.sin(cs.tm_yaw.to_f64() * d2r)
-    let cpit: f64 = std.f64.cos(cs.tm_pitch.to_f64() * d2r)
-    let spit: f64 = std.f64.sin(cs.tm_pitch.to_f64() * d2r)
-    let ox: f32 = r.x + r.w * 0.5f32 + cs.tm_pan_x
-    let oy: f32 = r.y + r.h * 0.5f32 + cs.tm_pan_y
-
-    let vox: Vec<ProjVoxel> = Vec.with_capacity<ProjVoxel>(non_air.len())
-    let k: u64 = 0u64
-    while k < non_air.len() {
-        let idx: u64 = non_air[k]
-        let p: BlockPos = blocks[idx].pos
-        let lx: f64 = p.x.to_f64() - cx_w
-        let ly: f64 = p.y.to_f64() - cy_w
-        let lz: f64 = p.z.to_f64() - cz_w
-        let rx: f64 = lx * cyaw - lz * syaw
-        let rz0: f64 = lx * syaw + lz * cyaw
-        let ry: f64 = ly * cpit - rz0 * spit
-        let rz: f64 = ly * spit + rz0 * cpit
-        let sid: u32 = cat.state_id(blocks[idx].state) ?? 0u32
-        let ap: marrow.BlockAppearance = cat.block_appear(sid)
-        let tc: u32 = shade_rgba(appear_face_rgba(ap, 1u8, 0x99AA_BBFFu32), 255u32, 255u32)
-        let fc: u32 = shade_rgba(appear_face_rgba(ap, 3u8, 0x8899_AAFFu32), 196u32, 255u32)
-        let sc: u32 = shade_rgba(appear_face_rgba(ap, 5u8, 0x7788_99FFu32), 145u32, 255u32)
-        vox.push(ProjVoxel {
-            depth: rz.to_f32(),
-            sx: ox + rx.to_f32() * scale,
-            sy: oy - ry.to_f32() * scale,
-            sz: cell,
-            top_col: tc,
-            side_col: sc,
-            front_col: fc,
-        })
-        k += 1u64
+    // Leave a 12px footer strip below the PiP rect so the post-GUI 3D pass never overlaps the size label.
+    let sh: f32 = if r.h > 24.0f32 { r.h - 12.0f32 } else { r.h }
+    let scene_r: marrow.Rect = kit_vanilla.snap_rect(marrow.rect(r.x, r.y, r.w, sh))
+    if scene_r.w > 1.0f32 && scene_r.h > 1.0f32
+        && scene_r.w <= marrow.UI_BLOCK_SCENE_MAX_DIM
+        && scene_r.h <= marrow.UI_BLOCK_SCENE_MAX_DIM {
+        let _ = marrow.Ui.block_scene(
+            "bg2.tm.pv.scene",
+            SCENE_ID_TM_PREVIEW,
+            scene_r,
+            cs.tm_yaw,
+            cs.tm_pitch,
+            cs.tm_pan_x,
+            cs.tm_pan_y,
+            cs.tm_zoom,
+            0u32,
+        )
     }
-    vox.sort_by { a, b =>
-        if a.depth < b.depth { .Less } else if a.depth > b.depth { .Greater } else { .Equal }
-    }
-    let vi: u64 = 0u64
-    while vi < vox.len() {
-        let v: ProjVoxel = vox[vi]
-        let s: f32 = kit_vanilla.snap_px(v.sz)
-        let x: f32 = kit_vanilla.snap_px(v.sx - s * 0.5f32)
-        let y: f32 = kit_vanilla.snap_px(v.sy - s * 0.5f32)
-        let top_h: f32 = if s >= 6.0f32 { kit_vanilla.snap_px(s * 0.30f32) } else { 1.0f32 }
-        let side_w: f32 = if s >= 6.0f32 { kit_vanilla.snap_px(s * 0.25f32) } else { 1.0f32 }
-        fill_rect(marrow.rect(x, y, s, s), v.front_col)
-        fill_rect(marrow.rect(x, y, s, top_h), v.top_col)
-        fill_rect(marrow.rect(x + s - side_w, y + top_h, side_w, s - top_h), v.side_col)
-        if s >= 7.0f32 {
-            frame_1px(marrow.rect(x, y, s, s), 0x0000_0055u32)
-        }
-        vi += 1u64
-    }
-    kit_vanilla.mc_label_styled_sdk("bg2.tm.pv.dim", "${span_x.to_i32()}x${span_y.to_i32()}x${span_z.to_i32()}",
-        r.x + 3.0f32, r.y + r.h - 10.0f32, 1.0f32, 0xA0A8_B4FFu32, true)
+    kit_vanilla.mc_label_styled_sdk(
+        "bg2.tm.pv.dim",
+        "${span[0u64]}x${span[1u64]}x${span[2u64]}",
+        r.x + 3.0f32, r.y + r.h - 10.0f32, 1.0f32, 0xA0A8_B4FFu32, true,
+    )
     marrow.Ui.pop_clip()
+}
+
+/// Draws a notched vanilla-style item tooltip inside the Template Manager, flipping to the left of
+/// the cursor whenever it would cross `avoid_x` (the `Ui.block_scene` preview well; see Marrow #794)
+/// while keeping full `build_bg2_tooltip_lines` metadata (Template/Redprint name, gadget FE/mode).
+priv fn draw_tm_item_tooltip(
+    mut cat: BlockCatalog,
+    cfg: Bg2Config,
+    item_hash: u64,
+    meta_id: u32,
+    mx: f32,
+    my: f32,
+    vw: f32,
+    vh: f32,
+    avoid_x: f32,
+    shift_now: bool,
+) needs { marrow.Ui, marrow.Assets, marrow.WorldRead } {
+    let lines: Vec<(str, u32)> = Vec.new<(str, u32)>()
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let full: i64 = marrow.Ui.item_tooltip_lines(item_hash, meta_id, mut buf.view_of_mut())
+    if full >= 4i64 {
+        let ok: bool = if full.to_u64() > buf.len() && full.to_u64() <= marrow.TOOLTIP_MAX_QUERY_BYTES {
+            buf = Vec.filled<u8>(full.to_u64(), 0u8)
+            marrow.Ui.item_tooltip_lines(item_hash, meta_id, mut buf.view_of_mut()) >= 4i64
+        } else {
+            full.to_u64() <= buf.len()
+        }
+        if ok {
+            let bv: [u8] = buf.view_of()
+            if marrow.decode_tooltip_lines_header(bv) is .Some((cnt, _)) {
+                let off: u64 = marrow.TOOLTIP_LINES_HDR_BYTES
+                let i: u16 = 0u16
+                while i < cnt {
+                    let .Some((sp, next)) = marrow.decode_tooltip_line_at(bv, off) else { break }
+                    let s: str = std.text.from_utf8_slice(bv[sp.text_off..(sp.text_off + sp.text_len)]) ?? ""
+                    let col: u32 = if sp.rgba != 0u32 { sp.rgba } else if i == 0u16 { COL_WHITE } else { COL_GRAY }
+                    lines.push((move s, col))
+                    off = next
+                    i += 1u16
+                }
+            }
+        }
+    }
+    let extra: Vec<(str, u32)> = build_bg2_tooltip_lines(mut cat, item_hash, meta_id, cfg, shift_now)
+    let ei: u64 = 0u64
+    while ei < extra.len() {
+        let (et, ec) = extra[ei]
+        lines.push((et.clone(), ec))
+        ei += 1u64
+    }
+    if lines.is_empty() { return }
+
+    let max_w: f32 = 0.0f32
+    let mi: u64 = 0u64
+    while mi < lines.len() {
+        let (lt, _lc) = lines[mi]
+        let lw: f32 = marrow.Ui.measure_text(lt, 0u8, 1.0f32, 0u8)
+        if lw > max_w { max_w = lw }
+        mi += 1u64
+    }
+    let title_gap: f32 = if lines.len() > 1u64 { 2.0f32 } else { 0.0f32 }
+    let w: f32 = kit_vanilla.snap_px(max_w + 10.0f32)
+    let h: f32 = kit_vanilla.snap_px(lines.len().to_f32() * 10.0f32 + title_gap + 8.0f32)
+    let tx: f32 = mx + 12.0f32
+    if (avoid_x > 0.0f32 && tx + w > avoid_x) || tx + w > vw - 4.0f32 {
+        tx = mx - 12.0f32 - w
+    }
+    if tx < 4.0f32 { tx = 4.0f32 }
+    if tx + w > vw - 4.0f32 { tx = if vw - w - 4.0f32 > 0.0f32 { vw - w - 4.0f32 } else { 0.0f32 } }
+    let ty: f32 = my - 12.0f32
+    if ty + h > vh - 4.0f32 { ty = vh - h - 4.0f32 }
+    if ty < 4.0f32 { ty = 4.0f32 }
+    let sr: marrow.Rect = kit_vanilla.snap_rect(marrow.rect(tx, ty, w, h))
+
+    let bg: u32 = 0x1000_10F0u32
+    let bt: u32 = 0x5000_FF50u32
+    let bb: u32 = 0x2800_7F50u32
+    fill_rect(marrow.rect(sr.x + 1.0f32, sr.y, sr.w - 2.0f32, 1.0f32), bg)
+    fill_rect(marrow.rect(sr.x + 1.0f32, sr.y + sr.h - 1.0f32, sr.w - 2.0f32, 1.0f32), bg)
+    fill_rect(marrow.rect(sr.x, sr.y + 1.0f32, sr.w, sr.h - 2.0f32), bg)
+    let ix: f32 = sr.x + 1.0f32
+    let iy: f32 = sr.y + 1.0f32
+    let iw: f32 = sr.w - 2.0f32
+    let ih: f32 = sr.h - 2.0f32
+    fill_rect(marrow.rect(ix, iy, iw, 1.0f32), bt)
+    fill_rect(marrow.rect(ix, iy + ih - 1.0f32, iw, 1.0f32), bb)
+    fill_rect(marrow.rect(ix, iy + 1.0f32, 1.0f32, ih - 2.0f32), bt)
+    fill_rect(marrow.rect(ix + iw - 1.0f32, iy + 1.0f32, 1.0f32, ih - 2.0f32), bt)
+
+    let cy: f32 = sr.y + 5.0f32
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let (lt, lc) = lines[li]
+        kit_vanilla.mc_label_styled_sdk("bg2.tm.tip.${li}", lt, sr.x + 5.0f32, cy, 1.0f32, lc, true)
+        cy += 10.0f32 + (if li == 0u64 { title_gap } else { 0.0f32 })
+        li += 1u64
+    }
 }
 
 priv fn slot_action_to_tm_click(act: marrow.SlotAction) -> Option<u8> {
@@ -1548,7 +1655,7 @@ priv fn draw_tm_screen(
     mut cat: BlockCatalog,
     vw: f32,
     vh: f32,
-) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Net } {
+) needs { marrow.Ui, marrow.Gpu, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Net } {
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
     fill_rect(marrow.rect(0.0f32, 0.0f32, vw, vh), COL_BACKDROP)
 
@@ -1569,9 +1676,9 @@ priv fn draw_tm_screen(
         (cs.tm_snap.s0_uuid, cs.tm_snap.s0_copy_uuid)
     }
     maybe_request_copy(mut cs, pv_u, pv_cu)
-    let pv_blocks: Vec<StatePos> = match cs.copy_cache.get_view(pv_u) {
-        .Some(ce) => state_pos_vec_clone(ce.blocks.view_of()),
-        .None => Vec.new<StatePos>(),
+    let pv_has_blocks: bool = match cs.copy_cache.get_view(pv_u) {
+        .Some(ce) => !ce.blocks.is_empty(),
+        .None => false,
     }
 
     // Left top: name field + Save/Load/Copy/Paste buttons + 2 container slots.
@@ -1597,14 +1704,18 @@ priv fn draw_tm_screen(
         cs.tm_status = ""
         let _ = send_c2s(.UpdateTemplateManager { pos, mode: 1u8, name: cs.tm_name_text.clone() })
     }
-    if kit_vanilla.mc_button_sdk(th, "bg2.tm.copy", loc_or("buildinggadgets2.buttons.copy", "Copy"), !pv_blocks.is_empty(), marrow.rect(lx, pr.y + 62.0f32, bw, bh)) {
-        match encode_template_json(cs.tm_name_text, pv_blocks.view_of()) {
+    if kit_vanilla.mc_button_sdk(th, "bg2.tm.copy", loc_or("buildinggadgets2.buttons.copy", "Copy"), pv_has_blocks, marrow.rect(lx, pr.y + 62.0f32, bw, bh)) {
+        let enc: Option<str> = match cs.copy_cache.get_view(pv_u) {
+            .Some(ce) => encode_template_json(cs.tm_name_text, ce.blocks.view_of()),
+            .None => .None,
+        }
+        match enc {
             .Some(json) => {
-                if json.len() > marrow.CLIPBOARD_MAX_BYTES {
-                    cs.tm_status = "Too large for 16 KiB clipboard"
+                if json.len() > marrow.CLIPBOARD_LARGE_MAX_BYTES {
+                    cs.tm_status = "Too large for 2 MiB clipboard"
                     cs.tm_status_col = 0xAA22_22FFu32
                     play_beep(0.6f32)
-                } else if marrow.Ui.set_clipboard(json) {
+                } else if marrow.Ui.set_clipboard_large(json) {
                     cs.tm_status = "Copied JSON (${json.len()} B)"
                     cs.tm_status_col = 0x1E7A_1EFFu32
                     play_beep(1.15f32)
@@ -1617,14 +1728,65 @@ priv fn draw_tm_screen(
             .None => {
                 cs.tm_status = "Encode failed"
                 cs.tm_status_col = 0xAA22_22FFu32
+                play_beep(0.6f32)
             },
         }
     }
     if kit_vanilla.mc_button_sdk(th, "bg2.tm.paste", loc_or("buildinggadgets2.buttons.paste", "Paste"), true, marrow.rect(lx + bw + 6.0f32, pr.y + 62.0f32, bw, bh)) {
-        // Honest fail-closed status until Marrow core adds Ui.get_clipboard (GAP-BG2-02).
-        cs.tm_status = "Clipboard read unavailable (core)"
-        cs.tm_status_col = 0xAA22_22FFu32
-        play_beep(0.6f32)
+        if cs.tm_snap.s1_count == 0u32 || is_redprint_hash(cs.tm_snap.s1_hash) {
+            cs.tm_status = "Insert paper or template"
+            cs.tm_status_col = 0xAA22_22FFu32
+            play_beep(0.6f32)
+        } else {
+            match read_clipboard_large() {
+                .Err(code) => {
+                    cs.tm_status = if code == marrow.CLIPBOARD_ERR_TOO_LARGE {
+                        "Clipboard > 2 MiB limit"
+                    } else if code == -3i64 {
+                        "Clipboard is not UTF-8"
+                    } else {
+                        "Clipboard read denied"
+                    }
+                    cs.tm_status_col = 0xAA22_22FFu32
+                    play_beep(0.6f32)
+                },
+                .Ok(txt) => {
+                    if txt.is_empty() {
+                        cs.tm_status = "Clipboard is empty"
+                        cs.tm_status_col = 0xAA22_22FFu32
+                        play_beep(0.6f32)
+                    } else if decode_template_json(txt) is .Some(dt) {
+                        if dt.blocks.is_empty() {
+                            cs.tm_status = "Template is empty"
+                            cs.tm_status_col = 0xAA22_22FFu32
+                            play_beep(0.6f32)
+                        } else {
+                            cs.paste_seq += 1u64
+                            let cu: Uuid128 = Uuid128 {
+                                hi: 0x4247_3250_4153_5445u64 ^ (cs.tick << 16u64),
+                                lo: cs.paste_seq,
+                            }
+                            let nm: str = if !dt.name.is_empty() { dt.name.clone() } else { cs.tm_name_text.clone() }
+                            let cnt: u64 = dt.blocks.len()
+                            if send_paste_data_to_server(pos, cu, nm, dt.blocks.view_of()) {
+                                if !nm.is_empty() { cs.tm_name_text = nm }
+                                cs.tm_status = "Pasted ${cnt} block(s)"
+                                cs.tm_status_col = 0x1E7A_1EFFu32
+                                play_beep(1.15f32)
+                            } else {
+                                cs.tm_status = "Template upload too large"
+                                cs.tm_status_col = 0xAA22_22FFu32
+                                play_beep(0.6f32)
+                            }
+                        }
+                    } else {
+                        cs.tm_status = "Invalid template JSON"
+                        cs.tm_status_col = 0xAA22_22FFu32
+                        play_beep(0.6f32)
+                    }
+                },
+            }
+        }
     }
 
     if !cs.tm_status.is_empty() {
@@ -1718,12 +1880,15 @@ priv fn draw_tm_screen(
     }
     let pv_r: marrow.Rect = marrow.rect(rx, pr.y + 39.0f32, rw, ph - 49.0f32)
     if cs.tm_show_materials {
-        let entries: Vec<MaterialEntry> = build_material_entries(mut cat, pv_blocks.view_of(), cs.mat_sort)
+        let entries: Vec<MaterialEntry> = match cs.copy_cache.get_view(pv_u) {
+            .Some(ce) => build_material_entries(mut cat, ce.blocks.view_of(), cs.mat_sort),
+            .None => Vec.new<MaterialEntry>(),
+        }
         let mh: u64 = draw_material_well(th, "bg2.tm.mat", mut cat, entries.view_of(), pv_r, mut cs.mat_scroll, sd, mx, my)
         if mh != 0u64 { hov_hash = mh; hov_meta = 0u32 }
     } else {
         let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "bg2.tm.pvwell", pv_r)
-        draw_tm_voxel_preview(mut cs, mut cat, pv_blocks.view_of(), inner, mx, my, buttons, sd)
+        draw_tm_scene_preview(mut cs, mut cat, pv_u, inner, mx, my, buttons, sd)
     }
 
     // Carried cursor item (drawn above slots) or hovered item tooltip.
@@ -1732,22 +1897,8 @@ priv fn draw_tm_screen(
         marrow.Ui.item("bg2.tm.carried", civ, marrow.rect(mx - 8.0f32, my - 8.0f32, 16.0f32, 16.0f32))
     } else if hov_hash != 0u64 {
         let shift_now: bool = (marrow.Input.mods_mask() & 1u8) != 0u8
-        let raw_lines: Vec<(str, u32)> = build_bg2_tooltip_lines(mut cat, hov_hash, hov_meta, cs.cfg, shift_now)
-        let extra: Vec<str> = Vec.with_capacity<str>(raw_lines.len())
-        let li: u64 = 0u64
-        while li < raw_lines.len() {
-            let (lt, lc) = raw_lines[li]
-            let code: str = if lc == COL_AQUA { "§b" }
-                else if lc == COL_RED { "§c" }
-                else if lc == COL_GREEN { "§a" }
-                else if lc == COL_GOLD { "§6" }
-                else if lc == 0xFF55_FFFFu32 { "§d" }
-                else if lc == 0x00AA_00FFu32 { "§2" }
-                else { "§7" }
-            extra.push("${code}${lt}")
-            li += 1u64
-        }
-        let _ = kit_vanilla.mc_item_tooltip_sdk("bg2.tm.tip", hov_hash, hov_meta, extra.view_of(), "")
+        let avoid_x: f32 = if cs.tm_show_materials { 0.0f32 } else { rx }
+        draw_tm_item_tooltip(mut cat, cs.cfg, hov_hash, hov_meta, mx, my, vw, vh, avoid_x, shift_now)
     }
 }
 
@@ -1842,7 +1993,7 @@ priv fn draw_config_screen(
 pub fn draw_active_screen(
     mut cs: ClientState,
     mut cat: BlockCatalog,
-) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+) needs { marrow.Ui, marrow.Gpu, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
     if cs.active_screen == 0u16 { return }
     let (vw, vh) = marrow.Ui.viewport()
     if vw <= 1.0f32 || vh <= 1.0f32 { return }
