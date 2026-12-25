@@ -4,7 +4,7 @@
 - **Pinned tag / branch:** `v26.1.2.4` (`main`)
 - **Pinned commit SHA:** `31f3a1bdde70ad01cbd72ac4d76096c9c4af5b1e` (2026-12-02)
 - **Upstream license:** MIT (`LICENSE` blob `86774466b55cb9a8341682720c411757316eeedd`)
-- **Target:** Standalone Marrow `v0.3.9+` (verified on `snap-0784086b`, `marrow 0.3.8`, `627` opcodes, `sdk_schema_hash = 0x1979CAB093B1DAB5`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow `v0.3.9+` (verified on `snap-0784086b`, `marrow 0.3.8`, `627` opcodes, `sdk_schema_hash = 0x1979CAB093B1DAB5`), Blood `0.0.23`, unmodified vanilla Minecraft `26.4.1`
 - **Port status:** `SHIPPED` (`v0.0.1`; **59 / 59** applicable `done`, **1** `n/a`, **0** `blocked`, **0** remaining)
 - **Resource namespace:** `buildinggadgets2` (exact upstream match)
 
