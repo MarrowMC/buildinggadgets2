@@ -642,8 +642,7 @@ pub fn write_gadget_data_to_mcp1(
     if patch.is_empty() {
         return .Some(component.empty_patch_bytes())
     }
-    let .Some(encoded) = component.encode_patch_checked(patch) else { return .None }
-    component.wrap_host_custom_data_mcp1(encoded.view_of())
+    component.encode_patch_checked(patch)
 }
 
 /// Reads the full canonical `MCP1` patch bytes for `meta_id` from the live host.
