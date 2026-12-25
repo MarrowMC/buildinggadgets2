@@ -1,0 +1,552 @@
+namespace buildinggadgets2
+
+// Authoritative item and fluid extraction/insertion across bound inventories
+// (vanilla containers via `storage_transfer_ex` and Marrow `PortBus` endpoints
+// such as Storage Drawers / Tom's Storage, including cross-dimension `DimPos`),
+// nested player-inventory containers (shulker boxes / bundles), and the
+// player's 36 main slots + offhand, with strict simulate-then-commit conservation.
+
+/// Maximum slots scanned on a single bound `PortBus` endpoint.
+priv const MAX_PORT_SCAN_SLOTS: u32 = 512u32
+
+/// Maximum slots scanned inside a nested item container (shulker box / bundle).
+priv const MAX_NESTED_SLOTS: u32 = 64u32
+
+/// Fluid kind: none.
+pub const FLUID_NONE: u8 = 0u8
+/// Fluid kind: water (`1000` mB <-> `minecraft:water_bucket`).
+pub const FLUID_WATER: u8 = 1u8
+/// Fluid kind: lava (`1000` mB <-> `minecraft:lava_bucket`).
+pub const FLUID_LAVA: u8 = 2u8
+
+/// Returns the bucket item hash for `fluid_kind`, or `0`.
+@budget(max_heap_allocs: 0)
+pub fn fluid_bucket_hash(fluid_kind: u8) -> u64 {
+    if fluid_kind == FLUID_WATER { return id_hash_str("minecraft:water_bucket") }
+    if fluid_kind == FLUID_LAVA { return id_hash_str("minecraft:lava_bucket") }
+    0u64
+}
+
+/// Returns the canonical fluid resource hash for `fluid_kind`, or `0`.
+@budget(max_heap_allocs: 0)
+pub fn fluid_resource_hash(fluid_kind: u8) -> u64 {
+    if fluid_kind == FLUID_WATER { return id_hash_str("minecraft:water") }
+    if fluid_kind == FLUID_LAVA { return id_hash_str("minecraft:lava") }
+    0u64
+}
+
+/// Returns the canonical hash of `minecraft:bucket`.
+@budget(max_heap_allocs: 0)
+pub fn empty_bucket_hash() -> u64 {
+    id_hash_str("minecraft:bucket")
+}
+
+/// Returns `true` when `stack` carries `minecraft:silk_touch` (level >= 1).
+pub fn stack_has_silk_touch(item_hash: u64, meta_id: u32) -> bool needs { marrow.WorldRead } {
+    if item_hash == 0u64 || meta_id == 0u32 || meta_id == marrow.META_ID_INVALID {
+        return false
+    }
+    let buf: [marrow.ItemEnchantment; 16] = [marrow.item_enchantment_empty(); 16]
+    let n: u32 = marrow.WorldRead.item_enchantments_for(item_hash, meta_id, mut buf)
+    let silk: u64 = id_hash_str("minecraft:silk_touch")
+    let lim: u64 = if n.to_u64() > 16u64 { 16u64 } else { n.to_u64() }
+    let i: u64 = 0u64
+    while i < lim {
+        if buf[i].hash == silk && buf[i].level > 0u32 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the maximum stack size for `(item_hash, meta_id)` (defaults to `64`, `1` for BG2 single-stack items).
+pub fn max_stack_for(item_hash: u64, meta_id: u32) -> u32 needs { marrow.WorldRead } {
+    if item_hash == 0u64 { return 64u32 }
+    if gadget_kind_of(item_hash).is_some() || is_template_hash(item_hash) || is_redprint_hash(item_hash) {
+        return 1u32
+    }
+    if item_hash == fluid_bucket_hash(FLUID_WATER) || item_hash == fluid_bucket_hash(FLUID_LAVA) {
+        return 1u32
+    }
+    if item_hash == empty_bucket_hash() {
+        return 16u32
+    }
+    if marrow.WorldRead.item_details_for(item_hash, meta_id) is .Some(det) {
+        if det.max_stack >= 1u32 && det.max_stack <= 99u32 {
+            return det.max_stack
+        }
+    }
+    64u32
+}
+
+/// Kind of accessible bound inventory at `DimPos`.
+@derive(Copy, Eq)
+pub enum BoundKind {
+    /// Not loaded, forbidden, locked, unopened loot, or not an inventory.
+    None
+    /// Vanilla `Container` / `WorldlyContainer` / double chest.
+    Vanilla
+    /// Marrow `PortBus` item endpoint (e.g. Storage Drawers, Tom's Storage).
+    PortBus
+}
+
+/// Validates a bound inventory target for `player_id` (loaded, world border, `may_interact`,
+/// rejects unopened loot tables and locked containers the player cannot open).
+pub fn probe_bound_inventory(player_id: u32, pos: DimPos, face_in: u8) -> BoundKind needs { marrow.WorldRead } {
+    if !pos_is_loaded(pos.dim, dpos_block(pos)) { return .None }
+    if !within_world_border(pos.dim, pos.x, pos.z) { return .None }
+    if player_id != 0u32 && !marrow.WorldRead.player_may_interact(player_id, pos.dim, pos.x, pos.y, pos.z) {
+        return .None
+    }
+    let face: u8 = if face_in < 6u8 { face_in } else { prim.FACE_NONE }
+    // Check vanilla container first (with loot-table & lock checks).
+    let lt_buf: [u8; 1] = [0u8; 1]
+    if marrow.WorldRead.container_info(pos.dim, pos.x, pos.y, pos.z, player_id, mut lt_buf) is .Some(ci) {
+        if (ci.flags & marrow.CONTAINER_FLAG_HAS_LOOT_TABLE) != 0u32 { return .None }
+        if (ci.flags & marrow.CONTAINER_FLAG_LOCKED) != 0u32
+            && (ci.flags & marrow.CONTAINER_FLAG_CAN_OPEN) == 0u32 {
+            return .None
+        }
+        if ci.slot_count > 0u32 {
+            return .Vanilla
+        }
+    }
+    // Check Marrow PortBus item endpoint (e.g. Storage Drawers, Tom's Storage, Template Manager).
+    let page: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty()]
+    let total: u32 = marrow.WorldRead.port_slots_query(
+        pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, 0u32, mut page,
+    )
+    if total > 0u32 {
+        return .PortBus
+    }
+    if marrow.WorldRead.port_info(pos.dim, pos.x, pos.y, pos.z, face) is .Some(pi) {
+        if pi.slot_count > 0u16 {
+            return .Vanilla
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `pos` is a valid bindable inventory for `player_id`.
+pub fn can_bind_inventory(player_id: u32, pos: DimPos, face: u8) -> bool needs { marrow.WorldRead } {
+    probe_bound_inventory(player_id, pos, face) != .None
+}
+
+priv fn bound_extract_plain(
+    player_id: u32,
+    pos: DimPos,
+    face_in: u8,
+    item_hash: u64,
+    need: u32,
+    simulate: bool,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if need == 0u32 || item_hash == 0u64 { return 0u32 }
+    let face: u8 = if face_in < 6u8 { face_in } else { prim.FACE_NONE }
+    match probe_bound_inventory(player_id, pos, face) {
+        .None => 0u32,
+        .Vanilla => {
+            let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+                pos.dim, pos.x, pos.y, pos.z, face, marrow.STORAGE_SLOT_ANY,
+                item_hash, component.META_ID_EMPTY, -(need.to_i64()), 0u16, simulate,
+            )
+            let got: i64 = -res.moved
+            if got <= 0i64 { 0u32 } else if got > need.to_i64() { need } else { got.to_u32() }
+        },
+        .PortBus => {
+            let got: i64 = marrow.WorldWrite.port_extract(
+                pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM,
+                item_hash, component.META_ID_EMPTY, need.to_i64(), simulate,
+            )
+            if got <= 0i64 { 0u32 } else if got > need.to_i64() { need } else { got.to_u32() }
+        },
+    }
+}
+
+priv fn bound_insert(
+    player_id: u32,
+    pos: DimPos,
+    face_in: u8,
+    item_hash: u64,
+    meta_id: u32,
+    amount: u32,
+    simulate: bool,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount == 0u32 || item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return 0u32 }
+    let face: u8 = if face_in < 6u8 { face_in } else { prim.FACE_NONE }
+    match probe_bound_inventory(player_id, pos, face) {
+        .None => 0u32,
+        .Vanilla => {
+            let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+                pos.dim, pos.x, pos.y, pos.z, face, marrow.STORAGE_SLOT_ANY,
+                item_hash, meta_id, amount.to_i64(), 0u16, simulate,
+            )
+            if res.moved <= 0i64 { 0u32 } else if res.moved > amount.to_i64() { amount } else { res.moved.to_u32() }
+        },
+        .PortBus => {
+            let got: i64 = marrow.WorldWrite.port_insert(
+                pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM,
+                item_hash, meta_id, amount.to_i64(), simulate,
+            )
+            if got <= 0i64 { 0u32 } else if got > amount.to_i64() { amount } else { got.to_u32() }
+        },
+    }
+}
+
+priv fn count_nested_plain(meta_id: u32, item_hash: u64) -> u32 needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == marrow.META_ID_INVALID { return 0u32 }
+    let .Some(info) = marrow.WorldRead.item_container_info(meta_id) else { return 0u32 }
+    if info.loot_table_bytes > 0u32 || info.non_empty_count == 0u32 { return 0u32 }
+    let total: u32 = 0u32
+    let start: u32 = 0u32
+    let page: [marrow.ContainerSlot; 32] = [marrow.container_slot_empty(); 32]
+    while start < info.slot_count && start < MAX_NESTED_SLOTS {
+        let got: u32 = marrow.WorldRead.item_container_slots(meta_id, start, mut page)
+        if got == 0u32 { break }
+        let lim: u64 = if got.to_u64() > 32u64 { 32u64 } else { got.to_u64() }
+        let i: u64 = 0u64
+        while i < lim {
+            if page[i].item_hash == item_hash && page[i].meta_id == component.META_ID_EMPTY {
+                total = std.u32.saturating_add(total, page[i].count)
+            }
+            i += 1u64
+        }
+        start += 32u32
+    }
+    total
+}
+
+/// Counts plain (unpatched) `item_hash` items in `player_id`'s inventory (including offhand and
+/// nested shulker boxes/bundles, matching `BuildingUtils.countItemStacks`).
+pub fn count_player_items(player_id: u32, item_hash: u64) -> u32 needs { marrow.WorldRead } {
+    if item_hash == 0u64 || item_hash == id_hash_str("minecraft:air") { return 0u32 }
+    let total: u32 = 0u32
+    let s: u16 = 0u16
+    while s < PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+        if !marrow.stack_handle_is_empty(sh) {
+            let mid: u32 = stack_meta_id(sh)
+            if sh.key.bits == item_hash && mid == component.META_ID_EMPTY {
+                total = std.u32.saturating_add(total, sh.amount.to_u32())
+            } else if sh.amount == 1i64 && mid != 0u32 {
+                total = std.u32.saturating_add(total, count_nested_plain(mid, item_hash))
+            }
+        }
+        s += 1u16
+    }
+    let oh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, SLOT_OFFHAND)
+    if !marrow.stack_handle_is_empty(oh) {
+        let mid: u32 = stack_meta_id(oh)
+        if oh.key.bits == item_hash && mid == component.META_ID_EMPTY {
+            total = std.u32.saturating_add(total, oh.amount.to_u32())
+        } else if oh.amount == 1i64 && mid != 0u32 {
+            total = std.u32.saturating_add(total, count_nested_plain(mid, item_hash))
+        }
+    }
+    total
+}
+
+/// Checks or atomically removes `count` plain units of `item_hash` from:
+/// 1. Bound inventory (if `has_bound`),
+/// 2. Player inventory (`0..36`, then offhand `40`), including nested shulker boxes/bundles.
+/// Only commits if the full `count` is available (strict conservation, zero partial loss).
+pub fn remove_items_for_build(
+    player_id: u32,
+    item_hash: u64,
+    count: u32,
+    simulate: bool,
+    has_bound: bool,
+    bound_pos: DimPos,
+    bind_dir: u8,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if count == 0u32 { return true }
+    if item_hash == 0u64 || item_hash == id_hash_str("minecraft:air") { return false }
+
+    // Always pre-check total availability before mutating anything.
+    let avail: u32 = 0u32
+    if has_bound {
+        avail = std.u32.saturating_add(avail, bound_extract_plain(player_id, bound_pos, bind_dir, item_hash, count, true))
+    }
+    if avail < count {
+        avail = std.u32.saturating_add(avail, count_player_items(player_id, item_hash))
+    }
+    if avail < count { return false }
+    if simulate { return true }
+
+    let rem: u32 = count
+    if has_bound && rem > 0u32 {
+        let got: u32 = bound_extract_plain(player_id, bound_pos, bind_dir, item_hash, rem, false)
+        rem -= got
+    }
+    // Direct player slots (0..36 then offhand 40).
+    let idx: u16 = 0u16
+    while idx <= PLAYER_INV_SLOTS && rem > 0u32 {
+        let slot: u16 = if idx == PLAYER_INV_SLOTS { SLOT_OFFHAND } else { idx }
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+        if !marrow.stack_handle_is_empty(sh) && sh.key.bits == item_hash && stack_meta_id(sh) == component.META_ID_EMPTY {
+            let have: u32 = sh.amount.to_u32()
+            let take: u32 = if have < rem { have } else { rem }
+            let left: i64 = sh.amount - take.to_i64()
+            let next: marrow.StackHandle = if left <= 0i64 {
+                marrow.stack_handle_empty()
+            } else {
+                marrow.StackHandle { key: sh.key, amount: left, aux_val: 0u64 }
+            }
+            if marrow.WorldWrite.set_player_slot(player_id, slot, next) {
+                rem -= take
+            }
+        }
+        idx += 1u16
+    }
+    // Nested containers (shulker boxes / bundles) in player inventory.
+    let nidx: u16 = 0u16
+    while nidx <= PLAYER_INV_SLOTS && rem > 0u32 {
+        let slot: u16 = if nidx == PLAYER_INV_SLOTS { SLOT_OFFHAND } else { nidx }
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+        if !marrow.stack_handle_is_empty(sh) && sh.amount == 1i64 {
+            let mid: u32 = stack_meta_id(sh)
+            if mid != 0u32 && mid != marrow.META_ID_INVALID && count_nested_plain(mid, item_hash) > 0u32 {
+                let got: u32 = marrow.WorldWrite.player_slot_container_extract(
+                    player_id, slot, item_hash, component.META_ID_EMPTY, rem,
+                )
+                if got <= rem { rem -= got } else { rem = 0u32 }
+            }
+        }
+        nidx += 1u16
+    }
+    if rem > 0u32 {
+        // Refund any partial extraction if a concurrent slot write failed (conservation invariant).
+        let taken: u32 = count - rem
+        if taken > 0u32 {
+            give_item_to_player(player_id, item_hash, component.META_ID_EMPTY, taken, has_bound, bound_pos, bind_dir)
+        }
+        return false
+    }
+    true
+}
+
+/// Inserts `count` of `(item_hash, meta_id)` into `player_id`'s main inventory (`0..36`),
+/// returning the leftover count that did not fit.
+pub fn insert_into_player_inv(
+    player_id: u32,
+    item_hash: u64,
+    meta_id: u32,
+    count: u32,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if count == 0u32 || item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return 0u32 }
+    let max_s: u32 = max_stack_for(item_hash, meta_id)
+    let rem: u32 = count
+    // Pass 1: merge into matching partial stacks.
+    if max_s > 1u32 {
+        let s: u16 = 0u16
+        while s < PLAYER_INV_SLOTS && rem > 0u32 {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+            if !marrow.stack_handle_is_empty(sh) && sh.key.bits == item_hash && stack_meta_id(sh) == meta_id {
+                let have: u32 = sh.amount.to_u32()
+                if have < max_s {
+                    let space: u32 = max_s - have
+                    let put: u32 = if rem < space { rem } else { space }
+                    let next: marrow.StackHandle = marrow.StackHandle {
+                        key: sh.key,
+                        amount: (have + put).to_i64(),
+                        aux_val: meta_id.to_u64(),
+                    }
+                    if marrow.WorldWrite.set_player_slot(player_id, s, next) {
+                        rem -= put
+                    }
+                }
+            }
+            s += 1u16
+        }
+    }
+    // Pass 2: fill empty slots.
+    let s2: u16 = 0u16
+    while s2 < PLAYER_INV_SLOTS && rem > 0u32 {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s2)
+        if marrow.stack_handle_is_empty(sh) {
+            let put: u32 = if rem < max_s { rem } else { max_s }
+            let next: marrow.StackHandle = marrow.StackHandle {
+                key: resource.key_from_bits(item_hash),
+                amount: put.to_i64(),
+                aux_val: meta_id.to_u64(),
+            }
+            if marrow.WorldWrite.set_player_slot(player_id, s2, next) {
+                rem -= put
+            }
+        }
+        s2 += 1u16
+    }
+    rem
+}
+
+/// Drops `count` of `(item_hash, meta_id)` at `pos` in `dim` with `pickup_delay` ticks.
+pub fn drop_stack_at(
+    dim: i32,
+    pos: marrow.Vec3d,
+    item_hash: u64,
+    meta_id: u32,
+    count: u32,
+    pickup_delay: i32,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if count == 0u32 || item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return }
+    let max_s: u32 = max_stack_for(item_hash, meta_id)
+    let rem: u32 = count
+    let zero_v: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    while rem > 0u32 {
+        let chunk: u32 = if rem < max_s { rem } else { max_s }
+        let sh: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(item_hash),
+            amount: chunk.to_i64(),
+            aux_val: meta_id.to_u64(),
+        }
+        let _ = marrow.WorldWrite.drop_item_ex(dim, pos, zero_v, sh, pickup_delay)
+        rem -= chunk
+    }
+}
+
+/// Returns items to the bound inventory first, then the player's inventory, then drops overflow
+/// at the player's position with `pickup_delay = 40` (mirrors `BuildingUtils.giveItemToPlayer`).
+pub fn give_item_to_player(
+    player_id: u32,
+    item_hash: u64,
+    meta_id: u32,
+    count: u32,
+    has_bound: bool,
+    bound_pos: DimPos,
+    bind_dir: u8,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if count == 0u32 || item_hash == 0u64 || item_hash == id_hash_str("minecraft:air") { return }
+    let rem: u32 = count
+    if has_bound {
+        let put: u32 = bound_insert(player_id, bound_pos, bind_dir, item_hash, meta_id, rem, false)
+        rem -= put
+    }
+    if rem > 0u32 {
+        rem = insert_into_player_inv(player_id, item_hash, meta_id, rem)
+    }
+    if rem > 0u32 {
+        let dim: i32 = marrow.WorldRead.player_dim(player_id)
+        let p: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+        drop_stack_at(dim, p, item_hash, meta_id, rem, 40i32)
+    }
+}
+
+/// Checks or consumes 1,000 mB (1 source block) of `fluid_kind` from a bound `PORT_DOMAIN_FLUID`
+/// endpoint or a filled bucket (`water_bucket` / `lava_bucket` -> returns empty `bucket`).
+pub fn remove_fluid_source(
+    player_id: u32,
+    fluid_kind: u8,
+    simulate: bool,
+    has_bound: bool,
+    bound_pos: DimPos,
+    bind_dir: u8,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let fh: u64 = fluid_resource_hash(fluid_kind)
+    let bh: u64 = fluid_bucket_hash(fluid_kind)
+    if fh == 0u64 || bh == 0u64 { return false }
+    if has_bound && pos_is_loaded(bound_pos.dim, dpos_block(bound_pos))
+        && within_world_border(bound_pos.dim, bound_pos.x, bound_pos.z)
+        && marrow.WorldRead.player_may_interact(player_id, bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z) {
+        let face: u8 = if bind_dir < 6u8 { bind_dir } else { prim.FACE_NONE }
+        let can: i64 = marrow.WorldWrite.port_extract(
+            bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z, face,
+            marrow.PORT_DOMAIN_FLUID, fh, 0u32, 1000i64, true,
+        )
+        if can == 1000i64 {
+            if simulate { return true }
+            let got: i64 = marrow.WorldWrite.port_extract(
+                bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z, face,
+                marrow.PORT_DOMAIN_FLUID, fh, 0u32, 1000i64, false,
+            )
+            if got == 1000i64 { return true }
+        }
+    }
+    if !remove_items_for_build(player_id, bh, 1u32, simulate, has_bound, bound_pos, bind_dir) {
+        return false
+    }
+    if !simulate {
+        give_item_to_player(player_id, empty_bucket_hash(), 0u32, 1u32, has_bound, bound_pos, bind_dir)
+    }
+    true
+}
+
+/// Returns 1,000 mB (1 source block) of `fluid_kind` into a bound `PORT_DOMAIN_FLUID` endpoint
+/// or an empty bucket in the bound/player inventory (voids if no receptacle, matching upstream).
+pub fn give_fluid_source(
+    player_id: u32,
+    fluid_kind: u8,
+    has_bound: bool,
+    bound_pos: DimPos,
+    bind_dir: u8,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let fh: u64 = fluid_resource_hash(fluid_kind)
+    let bh: u64 = fluid_bucket_hash(fluid_kind)
+    if fh == 0u64 || bh == 0u64 { return }
+    if has_bound && pos_is_loaded(bound_pos.dim, dpos_block(bound_pos))
+        && within_world_border(bound_pos.dim, bound_pos.x, bound_pos.z)
+        && marrow.WorldRead.player_may_interact(player_id, bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z) {
+        let face: u8 = if bind_dir < 6u8 { bind_dir } else { prim.FACE_NONE }
+        let can: i64 = marrow.WorldWrite.port_insert(
+            bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z, face,
+            marrow.PORT_DOMAIN_FLUID, fh, 0u32, 1000i64, true,
+        )
+        if can == 1000i64 {
+            let _ = marrow.WorldWrite.port_insert(
+                bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z, face,
+                marrow.PORT_DOMAIN_FLUID, fh, 0u32, 1000i64, false,
+            )
+            return
+        }
+    }
+    if remove_items_for_build(player_id, empty_bucket_hash(), 1u32, false, has_bound, bound_pos, bind_dir) {
+        give_item_to_player(player_id, bh, 0u32, 1u32, has_bound, bound_pos, bind_dir)
+    }
+}
+
+/// Counts available items in a `PortBus` or vanilla bound inventory (used only for sanity/diagnostics).
+pub fn count_bound_items(player_id: u32, pos: DimPos, face_in: u8, item_hash: u64) -> u32 needs { marrow.WorldRead } {
+    if item_hash == 0u64 { return 0u32 }
+    let face: u8 = if face_in < 6u8 { face_in } else { prim.FACE_NONE }
+    match probe_bound_inventory(player_id, pos, face) {
+        .None => 0u32,
+        .Vanilla => {
+            let lt: [u8; 1] = [0u8; 1]
+            let .Some(ci) = marrow.WorldRead.container_info(pos.dim, pos.x, pos.y, pos.z, player_id, mut lt) else {
+                return 0u32
+            }
+            let total: u32 = 0u32
+            let i: u32 = 0u32
+            while i < ci.slot_count && i < MAX_PORT_SCAN_SLOTS {
+                let sh: marrow.StackHandle = marrow.WorldRead.container_slot_get(pos.dim, pos.x, pos.y, pos.z, i.to_u16())
+                if !marrow.stack_handle_is_empty(sh) && sh.key.bits == item_hash && stack_meta_id(sh) == 0u32 {
+                    total = std.u32.saturating_add(total, sh.amount.to_u32())
+                }
+                i += 1u32
+            }
+            total
+        },
+        .PortBus => {
+            let total: u32 = 0u32
+            let start: u32 = 0u32
+            let page: [marrow.PortSlotView; 64] = [marrow.port_slot_view_empty(); 64]
+            while start < MAX_PORT_SCAN_SLOTS {
+                let n: u32 = marrow.WorldRead.port_slots_query(
+                    pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, start, mut page,
+                )
+                if start >= n { break }
+                let rem: u32 = n - start
+                let got: u64 = if rem > 64u32 { 64u64 } else { rem.to_u64() }
+                let i: u64 = 0u64
+                while i < got {
+                    if page[i].resource_hash == item_hash && page[i].meta_id == 0u32 && page[i].amount > 0i64 {
+                        let add: u32 = if page[i].amount > 1_000_000_000i64 { 1_000_000_000u32 } else { page[i].amount.to_u32() }
+                        total = std.u32.saturating_add(total, add)
+                    }
+                    i += 1u64
+                }
+                start += 64u32
+            }
+            total
+        },
+    }
+}

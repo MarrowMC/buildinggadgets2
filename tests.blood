@@ -1,0 +1,1048 @@
+namespace buildinggadgets2
+
+// Unit, property, codec, decompression-bomb, anti-exploit, `@budget`, `SimHost`,
+// and 500-step randomized conservation fuzz tests for Building Gadgets 2.
+
+priv const T_AIR: u32 = 0u32
+priv const T_STONE: u32 = 1u32
+priv const T_DIRT: u32 = 2u32
+priv const T_COBBLE: u32 = 3u32
+priv const T_BEDROCK: u32 = 4u32
+priv const T_CHEST: u32 = 5u32
+priv const T_WATER_SRC: u32 = 6u32
+priv const T_WATER_FLOW: u32 = 7u32
+priv const T_SLAB_BOT: u32 = 8u32
+priv const T_SLAB_DBL: u32 = 9u32
+priv const T_RENDER_BLK: u32 = 10u32
+priv const T_DOOR: u32 = 11u32
+priv const T_LOG_X: u32 = 12u32
+priv const T_LOG_Z: u32 = 13u32
+priv const T_TM: u32 = 14u32
+
+priv const BG1_VALID_B64: str = "H4sIAAAAAAACCuNiYOBkYElJLEnkYmBgYORiYC0uSSxJ5WBg8UvMTWXgz83MS00uSkwrsSouyc9LBalmLsgvZgEqZmJAAowgEgBzAWG4TQAAAA=="
+priv const BG1_BOMB_B64: str = "H4sIAAAAAAACCu3BIQEAAAACILP/B5v9ADQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAG/BEe1SAAAEAA=="
+
+priv fn t_reg(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    sid: u32,
+    name: str,
+    block_id: str,
+    item_id: str,
+    is_def: bool,
+    flags: u32,
+    hardness: f32,
+    boxes: [f32],
+) {
+    marrow.sim_register_block_state(sim, sid, name, is_def, flags, hardness, boxes)
+    let bh: u64 = id_hash_str(block_id)
+    let ih: u64 = if item_id.is_empty() { 0u64 } else { id_hash_str(item_id) }
+    marrow.sim_set_block_meta(sim, sid, .Some(marrow.BlockMeta {
+        block_hash: bh,
+        block_item_hash: ih,
+        clone_item_hash: ih,
+        fluid_hash: 0u64,
+        fluid_bucket_hash: 0u64,
+        host_state_id: sid,
+        light_emission: 0u8,
+        flags: 0u8,
+    }))
+    if is_def && ih != 0u64 {
+        marrow.sim_set_item_to_block(sim, ih, sid)
+    }
+}
+
+priv fn t_setup_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let cube: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let bot: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32]
+    let none: [f32; 0] = []
+    let k: u32 = marrow.BLOCK_KNOWN
+    t_reg(sim, T_AIR, "minecraft:air", "minecraft:air", "", true, k | marrow.BLOCK_REPLACEABLE, 0.0f32, none)
+    t_reg(sim, T_STONE, "minecraft:stone", "minecraft:stone", "minecraft:stone", true, k | marrow.BLOCK_FULL_CUBE | marrow.BLOCK_OCCLUDES, 1.5f32, cube)
+    t_reg(sim, T_DIRT, "minecraft:dirt", "minecraft:dirt", "minecraft:dirt", true, k | marrow.BLOCK_FULL_CUBE | marrow.BLOCK_OCCLUDES, 0.5f32, cube)
+    t_reg(sim, T_COBBLE, "minecraft:cobblestone", "minecraft:cobblestone", "minecraft:cobblestone", true, k | marrow.BLOCK_FULL_CUBE | marrow.BLOCK_OCCLUDES, 2.0f32, cube)
+    t_reg(sim, T_BEDROCK, "minecraft:bedrock", "minecraft:bedrock", "minecraft:bedrock", true, k, -1.0f32, cube)
+    t_reg(sim, T_CHEST, "minecraft:chest", "minecraft:chest", "minecraft:chest", true, k | marrow.BLOCK_ENTITY, 2.5f32, cube)
+    t_reg(sim, T_WATER_SRC, "minecraft:water[level=0]", "minecraft:water", "", true, k | marrow.BLOCK_REPLACEABLE | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_SOURCE, 100.0f32, none)
+    t_reg(sim, T_WATER_FLOW, "minecraft:water[level=4]", "minecraft:water", "", false, k | marrow.BLOCK_REPLACEABLE | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_ANY, 100.0f32, none)
+    t_reg(sim, T_SLAB_BOT, "minecraft:oak_slab[type=bottom,waterlogged=false]", "minecraft:oak_slab", "minecraft:oak_slab", true, k, 2.0f32, bot)
+    t_reg(sim, T_SLAB_DBL, "minecraft:oak_slab[type=double,waterlogged=false]", "minecraft:oak_slab", "minecraft:oak_slab", false, k, 2.0f32, cube)
+    t_reg(sim, T_RENDER_BLK, "buildinggadgets2:render_block", "buildinggadgets2:render_block", "", true, k, 20.0f32, cube)
+    t_reg(sim, T_DOOR, "minecraft:oak_door", "minecraft:oak_door", "minecraft:oak_door", true, k, 3.0f32, cube)
+    t_reg(sim, T_LOG_X, "minecraft:oak_log[axis=x]", "minecraft:oak_log", "minecraft:oak_log", false, k, 2.0f32, cube)
+    t_reg(sim, T_LOG_Z, "minecraft:oak_log[axis=z]", "minecraft:oak_log", "minecraft:oak_log", true, k, 2.0f32, cube)
+    t_reg(sim, T_TM, "buildinggadgets2:template_manager", "buildinggadgets2:template_manager", "buildinggadgets2:template_manager", true, k, 2.0f32, cube)
+
+    marrow.sim_add_tag(sim, id_hash_str(TAG_BG2_DENY), resource.key_from_bits(id_hash_str("minecraft:bedrock")))
+    marrow.sim_add_tag(sim, id_hash_str(TAG_BG2_DENY), resource.key_from_bits(id_hash_str("minecraft:oak_door")))
+    marrow.sim_add_tag(sim, id_hash_str(TAG_RELOCATION_NOT_SUPPORTED), resource.key_from_bits(id_hash_str("buildinggadgets2:render_block")))
+
+    let cx: i32 = -3i32
+    while cx <= 3i32 {
+        let cz: i32 = -3i32
+        while cz <= 3i32 {
+            marrow.sim_set_chunk_loaded(sim, 0i32, cx, cz, true)
+            cz += 1i32
+        }
+        cx += 1i32
+    }
+    marrow.sim_set_chunk_loaded(sim, -1i32, 0i32, 0i32, true)
+}
+
+priv fn t_stack(id: str, count: i64, meta_id: u32) -> marrow.StackHandle {
+    marrow.StackHandle {
+        key: resource.key_from_bits(id_hash_str(id)),
+        amount: count,
+        aux_val: meta_id.to_u64(),
+    }
+}
+
+priv fn t_tick_until_idle(
+    mut srv: ServerState,
+    mut cat: BlockCatalog,
+    max_ticks: u32,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let t: u32 = 0u32
+    while t < max_ticks && (!srv.world.jobs.is_empty() || !srv.world.render_blocks.is_empty()) {
+        server_tick_all(mut srv, mut cat)
+        t += 1u32
+    }
+    t
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_hot_paths(mut buf: Vec<BlockPos>) -> u64 {
+    let p: marrow.Vec3d = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    collect_mode_candidates_into(.Surface, false, DIR_UP, bpos(0i32, 63i32, 4i32), p, 1.62f64, DIR_SOUTH, 5i32, false, mut buf, 256u64)
+    let n1: u64 = buf.len()
+    let _ = rgba_to_abgr_le(0x1122_3344u32)
+    let _ = shade_rgba(0x80A0_C0FFu32, 200u32, 128u32)
+    let _ = energy_bar_width(250_000i32, 500_000i32)
+    let _ = hsv_energy_rgb(250_000i32, 500_000i32)
+    let _ = horiz_facing_from_yaw(90.0f32)
+    let _ = look_dir_from_yaw_pitch(0.0f32, 0.0f32)
+    let _ = job_amount_per_tick(1500u64)
+    let _ = rotate_pos_cw90(bpos(3i32, 2i32, -5i32))
+    let _ = destruction_box(bpos(0i32, 64i32, 0i32), DIR_NORTH, DIR_SOUTH, 1i32, 2i32, 1i32, 0i32, 3i32)
+    n1
+}
+
+test "content_pack_registers_exact_bg2_counts" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let .Ok { value: raw } = content.ContentPackBuilder.finish_checked(move b) else {
+        assert false
+        return
+    }
+    assert content.verify_digest(raw.view_of()) is .Ok { .. }
+    assert content.count_of(raw.view_of(), content.TBL_BLOCK) == 2u32
+    assert content.count_of(raw.view_of(), content.TBL_ITEM) == 8u32
+    assert content.count_of(raw.view_of(), content.TBL_CREATIVE_TAB) == 1u32
+    assert content.count_of(raw.view_of(), content.TBL_SOUND) == 1u32
+    assert content.count_of(raw.view_of(), content.TBL_KEYBIND) == 4u32
+    let .Ok { value: view } = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    assert view.item_bar_count() == 5u32
+}
+
+test "hot_paths_zero_heap_allocs" {
+    let buf: Vec<BlockPos> = Vec.with_capacity<BlockPos>(256u64)
+    let n: u64 = t_zero_alloc_hot_paths(mut buf)
+    assert n == 25u64
+    assert rgba_to_abgr_le(0x1122_3344u32) == 0x4433_2211u32
+    assert job_amount_per_tick(10u64) == 1u64
+    assert job_amount_per_tick(60u64) == 5u64
+    assert job_amount_per_tick(3000u64) == 10u64
+    assert job_amount_per_tick(99999u64) == 50u64
+}
+
+test "gadget_data_mcp1_roundtrip_energy_bar_and_siblings" {
+    let d: GadgetData = GadgetData.default()
+    let seq: u64 = 10u64
+    d.uuid = next_uuid_from(42u64, mut seq)
+    d.copy_uuid = next_uuid_from(42u64, mut seq)
+    d.set_mode(.Building, .VerticalWall)
+    d.render_type = .Snap
+    d.range = 7i32
+    d.set_toggle(.Fuzzy, true)
+    d.set_toggle(.PlaceOnTop, true)
+    d.has_bound = true
+    d.bound_pos = dpos(-1i32, 12i32, 65i32, -30i32)
+    d.bind_dir = DIR_EAST
+    d.anchor_pos = bpos(4i32, 64i32, 9i32)
+    d.anchor_side = DIR_UP
+    d.anchor_list.push(bpos(0i32, 1i32, 0i32))
+    d.anchor_list.push(bpos(1i32, 1i32, 0i32))
+    d.copy_start = bpos(1i32, 2i32, 3i32)
+    d.copy_end = bpos(4i32, 5i32, 6i32)
+    d.relative_paste = bpos(-2i32, 3i32, 4i32)
+    d.left = 2i32; d.right = 3i32; d.up = 4i32; d.down = 1i32; d.depth = 8i32
+    d.block_state = "minecraft:oak_stairs[facing=east,half=top]"
+    d.template_name = "My House"
+    d.energy = 250_000i32
+    // Push 12 undo UUIDs -> cap 10, oldest 2 evicted.
+    let first_u: Uuid128 = next_uuid_from(99u64, mut seq)
+    assert d.push_undo(first_u).is_none()
+    let k: u32 = 0u32
+    let evicted_first: bool = false
+    while k < 10u32 {
+        if d.push_undo(next_uuid_from(99u64, mut seq)) is .Some(ev) {
+            if ev == first_u { evicted_first = true }
+        }
+        k += 1u32
+    }
+    assert evicted_first
+    assert d.undo_list.len() == MAX_UNDO_LIST
+
+    // Preserve sibling custom_name component.
+    let base_p: component.ComponentPatch = component.ComponentPatch.new()
+    base_p.set_key(component.KEY_CUSTOM_NAME, "BuilderPro")
+    let base_raw: Vec<u8> = component.encode_patch(base_p)
+    let .Some(wrapped) = write_gadget_data_to_mcp1(base_raw.view_of(), d, true, 500_000i32) else {
+        assert false; return
+    }
+    let d2: GadgetData = read_gadget_data_from_mcp1(wrapped.view_of())
+    assert d2.uuid == d.uuid && d2.copy_uuid == d.copy_uuid
+    assert d2.effective_mode(.Building) == .VerticalWall
+    assert d2.render_type == .Snap && d2.range == 7i32
+    assert d2.get_toggle(.Fuzzy) && d2.get_toggle(.PlaceOnTop) && !d2.get_toggle(.Bind)
+    assert d2.has_bound && d2.bound_pos == d.bound_pos && d2.bind_dir == DIR_EAST
+    assert d2.anchor_list.len() == 2u64 && d2.undo_list.len() == 10u64
+    assert d2.block_state == d.block_state && d2.template_name == "My House"
+    assert d2.energy == 250_000i32
+    // Verify sibling component and marrow:bar exist (6/13 yellow).
+    let .Some(unw) = component.unwrap_host_custom_data_mcp1(wrapped.view_of()) else { assert false; return }
+    let .Some(p2) = component.decode_patch(unw.view_of()) else { assert false; return }
+    assert p2.has_key(component.KEY_CUSTOM_NAME)
+    let .Some(bp) = p2.get_payload(component.KEY_BAR) else { assert false; return }
+    let .Some((bw, brgb)) = component.decode_bar_payload(bp) else { assert false; return }
+    assert bw == 6u8 && brgb == 0x00FF_FF00u32
+    // Full energy clears marrow:bar.
+    d.energy = 500_000i32
+    let .Some(full_w) = write_gadget_data_to_mcp1(wrapped.view_of(), d, true, 500_000i32) else { assert false; return }
+    let .Some(full_u) = component.unwrap_host_custom_data_mcp1(full_w.view_of()) else { assert false; return }
+    let .Some(fp) = component.decode_patch(full_u.view_of()) else { assert false; return }
+    assert !fp.has_key(component.KEY_BAR)
+    // CutPaste defaults PasteReplace to true; CopyPaste defaults to false.
+    let def_gd: GadgetData = GadgetData.default()
+    assert def_gd.paste_replace(.CutPaste)
+    assert !def_gd.paste_replace(.CopyPaste)
+    // Formatting helpers.
+    assert tidy_value(0i32) == "0"
+    assert tidy_value(500_000i32) == "500.0k"
+    assert tidy_value(1_000_000i32) == "1.0M"
+    assert format_commas(500_000i32) == "500,000"
+    assert format_commas(5_000_000i32) == "5,000,000"
+    // Corrupt bytes rejected.
+    let enc: Vec<u8> = encode_gadget_data(d)
+    assert decode_gadget_data(enc[0u64..(enc.len() - 1u64)]).is_none()
+    enc[0u64] = 0u8
+    assert decode_gadget_data(enc.view_of()).is_none()
+}
+
+test "blockstate_clean_rotate_and_cost" {
+    // Stairs half=top must be kept; waterlogged=true must be reset to false.
+    let cleaned: str = clean_block_state_with_default(
+        "minecraft:oak_stairs[facing=east,half=top,shape=straight,waterlogged=true]",
+        "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]",
+    )
+    assert cleaned == "minecraft:oak_stairs[facing=east,half=top,shape=straight,waterlogged=false]"
+    // Double plant half=upper must reset to lower; age resets to 0.
+    let dp: str = clean_block_state_with_default("minecraft:sunflower[half=upper]", "minecraft:sunflower[half=lower]")
+    assert dp == "minecraft:sunflower[half=lower]"
+    let wh: str = clean_block_state_with_default("minecraft:wheat[age=7]", "minecraft:wheat[age=0]")
+    assert wh == "minecraft:wheat[age=0]"
+    // 4x CW90 rotation is identity for facing, axis, 4-way fence, rail, sign rotation, orientation.
+    let fence: str = "minecraft:oak_fence[east=false,north=true,south=false,west=false]"
+    let r1: str = rotate_state_name_cw90(fence)
+    assert r1 == "minecraft:oak_fence[east=true,north=false,south=false,west=false]"
+    let r4: str = rotate_state_name_cw90(rotate_state_name_cw90(rotate_state_name_cw90(r1)))
+    assert r4 == fence
+    assert rotate_state_name_cw90("minecraft:oak_log[axis=x]") == "minecraft:oak_log[axis=z]"
+    assert rotate_state_name_cw90("minecraft:rail[shape=north_east]") == "minecraft:rail[shape=south_east]"
+    assert rotate_state_name_cw90("minecraft:oak_sign[rotation=14]") == "minecraft:oak_sign[rotation=2]"
+    // Multi-item costs.
+    assert item_count_for_state_name("minecraft:oak_slab[type=double,waterlogged=false]") == 2u32
+    assert item_count_for_state_name("minecraft:oak_slab[type=bottom,waterlogged=false]") == 1u32
+    assert item_count_for_state_name("minecraft:candle[candles=3,lit=false]") == 3u32
+    assert item_count_for_state_name("minecraft:snow[layers=5]") == 5u32
+    // Structure rotation with symmetric colliding TE positions does NOT overwrite/lose either TE!
+    let s: Vec<StatePos> = Vec.new<StatePos>()
+    s.push(StatePos { state: "minecraft:chest[facing=north]", pos: bpos(1i32, 0i32, 0i32) })
+    s.push(StatePos { state: "minecraft:chest[facing=east]", pos: bpos(0i32, 0i32, 1i32) })
+    let t: Vec<TagPos> = Vec.new<TagPos>()
+    let b1: Vec<u8> = Vec.filled<u8>(1u64, 0xAAu8)
+    let b2: Vec<u8> = Vec.filled<u8>(1u64, 0xBBu8)
+    t.push(TagPos { pos: bpos(1i32, 0i32, 0i32), nbt_bytes: move b1 })
+    t.push(TagPos { pos: bpos(0i32, 0i32, 1i32), nbt_bytes: move b2 })
+    let (rs, rt) = rotate_structure_cw90(s.view_of(), t.view_of())
+    assert rs.len() == 2u64 && rt.len() == 2u64
+    assert rt[0u64].pos == bpos(0i32, 0i32, 1i32) && rt[0u64].nbt_bytes[0u64] == 0xAAu8
+    assert rt[1u64].pos == bpos(-1i32, 0i32, 0i32) && rt[1u64].nbt_bytes[0u64] == 0xBBu8
+}
+
+test "all_mode_geometries_and_connected_bfs" {
+    let out: Vec<BlockPos> = Vec.with_capacity<BlockPos>(1024u64)
+    let pp: marrow.Vec3d = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    // BuildToMe: start z=5, player z=0, hit NORTH -> i=1..5 (4 blocks).
+    collect_mode_candidates_into(.BuildToMe, false, DIR_NORTH, bpos(0i32, 64i32, 5i32), pp, 1.62f64, DIR_SOUTH, 1i32, false, mut out, 1024u64)
+    assert out.len() == 4u64 && out[0u64] == bpos(0i32, 0i32, -1i32) && out[3u64] == bpos(0i32, 0i32, -4i32)
+    // VerticalColumn build (UP, range 5) -> 5 blocks y=1..5.
+    collect_mode_candidates_into(.VerticalColumn, false, DIR_UP, bpos(0i32, 63i32, 5i32), pp, 1.62f64, DIR_SOUTH, 5i32, false, mut out, 1024u64)
+    assert out.len() == 5u64 && out[0u64] == bpos(0i32, 1i32, 0i32) && out[4u64] == bpos(0i32, 5i32, 0i32)
+    // VerticalColumn exchange (UP, range 5, facing SOUTH) -> z=-2..2.
+    collect_mode_candidates_into(.VerticalColumn, true, DIR_UP, bpos(0i32, 63i32, 5i32), pp, 1.62f64, DIR_SOUTH, 5i32, false, mut out, 1024u64)
+    assert out.len() == 5u64 && out[0u64] == bpos(0i32, 0i32, -2i32)
+    // HorizontalRow build vs exchange.
+    collect_mode_candidates_into(.HorizontalRow, false, DIR_UP, bpos(0i32, 63i32, 5i32), pp, 1.62f64, DIR_SOUTH, 4i32, true, mut out, 1024u64)
+    assert out.len() == 4u64 && out[0u64] == bpos(0i32, 1i32, 0i32) && out[3u64] == bpos(0i32, 1i32, 3i32)
+    collect_mode_candidates_into(.HorizontalRow, true, DIR_UP, bpos(0i32, 63i32, 5i32), pp, 1.62f64, DIR_SOUTH, 5i32, false, mut out, 1024u64)
+    assert out.len() == 5u64
+    // HorizontalWall (UP, range 3) -> 3x3 = 9.
+    collect_mode_candidates_into(.HorizontalWall, false, DIR_UP, bpos(0i32, 63i32, 5i32), pp, 1.62f64, DIR_SOUTH, 3i32, true, mut out, 1024u64)
+    assert out.len() == 9u64
+    // VerticalWall (UP, range 3) -> 3 wide x 3 tall = 9.
+    collect_mode_candidates_into(.VerticalWall, false, DIR_UP, bpos(0i32, 63i32, 5i32), pp, 1.62f64, DIR_SOUTH, 3i32, false, mut out, 1024u64)
+    assert out.len() == 9u64
+    // Grid (range 1 -> r=2, lo=-2..2, step=2 -> {-2,0,2}^2 = 9).
+    collect_mode_candidates_into(.Grid, false, DIR_UP, bpos(0i32, 63i32, 5i32), pp, 1.62f64, DIR_SOUTH, 1i32, true, mut out, 1024u64)
+    assert out.len() == 9u64
+    // Stairs (range 4, UP, placeOnTop).
+    collect_mode_candidates_into(.Stairs, false, DIR_UP, bpos(0i32, 63i32, 5i32), pp, 1.62f64, DIR_SOUTH, 4i32, true, mut out, 1024u64)
+    assert out.len() == 4u64 && out[0u64] == bpos(0i32, 1i32, 0i32) && out[3u64] == bpos(0i32, 4i32, 3i32)
+    // Connected-area BFS drops disconnected island.
+    let pts: [BlockPos; 4] = [bpos(0i32, 0i32, 0i32), bpos(1i32, 0i32, 0i32), bpos(3i32, 0i32, 0i32), bpos(4i32, 0i32, 0i32)]
+    let conn: Vec<BlockPos> = remove_unconnected(ZERO_POS, pts, DIR_UP)
+    assert conn.len() == 2u64
+    // Destruction box: depth 0 is None; (1,1,1,0,2) facing NORTH -> 3x2x2.
+    assert destruction_box(ZERO_POS, DIR_NORTH, DIR_SOUTH, 1i32, 1i32, 1i32, 0i32, 0i32).is_none()
+    let .Some(db) = destruction_box(bpos(10i32, 64i32, 10i32), DIR_NORTH, DIR_SOUTH, 1i32, 1i32, 1i32, 0i32, 2i32) else {
+        assert false; return
+    }
+    assert db.max_x - db.min_x + 1i32 == 3i32
+    assert db.max_y - db.min_y + 1i32 == 2i32
+    assert db.max_z - db.min_z + 1i32 == 2i32
+    // Copy box validation overflow safety.
+    assert validate_copy_box(int_box_from_corners(bpos(0i32, 0i32, 0i32), bpos(501i32, 0i32, 0i32))) is .Err(.AxisTooLarge { .. })
+    assert validate_copy_box(int_box_from_corners(bpos(0i32, 0i32, 0i32), bpos(100i32, 100i32, 100i32))) is .Err(.VolumeTooLarge { .. })
+    assert validate_copy_box(int_box_from_corners(bpos(-2_000_000_000i32, 0i32, 0i32), bpos(2_000_000_000i32, 0i32, 0i32))) is .Err(.AxisTooLarge { .. })
+}
+
+test "template_json_bg2_bg1_and_decompression_bomb_rejection" {
+    let list: Vec<StatePos> = Vec.new<StatePos>()
+    list.push(StatePos { state: "minecraft:stone", pos: bpos(0i32, 0i32, 0i32) })
+    list.push(StatePos { state: "minecraft:oak_stairs[facing=east,half=bottom]", pos: bpos(1i32, 0i32, 0i32) })
+    list.push(StatePos { state: "minecraft:air", pos: bpos(0i32, 1i32, 0i32) })
+    list.push(StatePos { state: "minecraft:oak_slab[type=double,waterlogged=false]", pos: bpos(1i32, 1i32, 0i32) })
+
+    let .Some(json) = encode_template_json("Cottage \"1\"", list.view_of()) else { assert false; return }
+    assert json.contains("\"minecraft:oak_slab\":2")
+    let .Some(dec) = decode_template_json(json) else { assert false; return }
+    assert !dec.from_legacy_bg1
+    assert dec.name == "Cottage \"1\""
+    assert dec.blocks.len() == 4u64
+    assert dec.blocks[1u64].state == "minecraft:oak_stairs[facing=east,half=bottom]"
+
+    // BG2P RLE roundtrip.
+    let .Some(pw) = encode_packed_wire(list.view_of()) else { assert false; return }
+    let .Some(unp) = decode_packed_wire(pw.view_of()) else { assert false; return }
+    assert unp.len() == 4u64 && unp[3u64].state == "minecraft:oak_slab[type=double,waterlogged=false]"
+
+    // Legacy BG1 valid gzipped NBT import (2x1x1 stone).
+    let bg1_json: str = "{\"header\":{\"bounding_box\":{\"min_x\":0,\"min_y\":0,\"min_z\":0,\"max_x\":1,\"max_y\":0,\"max_z\":0}},\"body\":\"${BG1_VALID_B64}\"}"
+    let .Some(bg1) = decode_template_json(bg1_json) else { assert false; return }
+    assert bg1.from_legacy_bg1 && bg1.blocks.len() == 2u64
+    assert bg1.blocks[0u64].state == "minecraft:stone" && bg1.blocks[1u64].state == "minecraft:stone"
+
+    // Legacy BG1 gzip decompression bomb (256 KiB zeros in ~270 B) MUST be rejected!
+    let bomb_json: str = "{\"header\":{\"bounding_box\":{\"min_x\":0,\"min_y\":0,\"min_z\":0,\"max_x\":1,\"max_y\":0,\"max_z\":0}},\"body\":\"${BG1_BOMB_B64}\"}"
+    assert decode_template_json(bomb_json).is_none()
+
+    // Malformed / out-of-bounds / trailing / deep-nesting inputs MUST be rejected.
+    assert decode_template_json("").is_none()
+    assert decode_template_json("{not json}").is_none()
+    assert decode_template_json("${json} trailing").is_none()
+    assert decode_template_json("{\"name\":\"x\",\"statePosArrayList\":\"{startpos:{X:0,Y:0,Z:0},endpos:{X:999,Y:0,Z:0},blockstatemap:[{Name:\\\"minecraft:stone\\\"}],statelist:[I;0]}\"}").is_none()
+    assert decode_template_json("{\"name\":\"x\",\"statePosArrayList\":\"{startpos:{X:0,Y:0,Z:0},endpos:{X:0,Y:0,Z:0},blockstatemap:[{Name:\\\"minecraft:stone\\\"}],statelist:[I;5]}\"}").is_none()
+    assert decode_template_json("{\"name\":\"x\",\"statePosArrayList\":\"{startpos:{X:0,Y:0,Z:0},endpos:{X:0,Y:0,Z:0},blockstatemap:[{Name:\\\"minecraft:stone\\\"}],statelist:[I;-1]}\"}").is_none()
+    assert decode_template_json("{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}").is_none()
+    assert decode_template_json("{\"header\":{\"bounding_box\":{\"min_x\":0,\"min_y\":0,\"min_z\":0,\"max_x\":0,\"max_y\":0,\"max_z\":0}},\"body\":\"!!!=\"}").is_none()
+}
+
+test "world_data_save_roundtrip_and_corruption_rejection" {
+    let wd: Bg2WorldData = Bg2WorldData.new()
+    let u1: Uuid128 = next_uuid_from(7u64, mut wd.uuid_seq)
+    let u2: Uuid128 = next_uuid_from(7u64, mut wd.uuid_seq)
+    let blocks: Vec<StatePos> = Vec.new<StatePos>()
+    blocks.push(StatePos { state: "minecraft:stone", pos: ZERO_POS })
+    wd.copy_map.insert(u1, move blocks)
+    assert wd.add_redprint(u1, "starter")
+    assert !wd.add_redprint(u2, "starter")
+    let ue: Vec<StatePos> = Vec.new<StatePos>()
+    ue.push(StatePos { state: "minecraft:dirt", pos: bpos(2i32, 64i32, 3i32) })
+    wd.undo_map.insert(u2, UndoRecord { dim: 0i32, paid_survival: true, entries: move ue })
+    wd.template_managers.insert(dpos(0i32, 1i32, 64i32, 1i32), TemplateManagerState {
+        slot0: SavedStack.empty(),
+        slot1: SavedStack { item_hash: id_hash_str("minecraft:paper"), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() },
+    })
+    wd.render_blocks.insert(dpos(0i32, 5i32, 64i32, 5i32), RenderBlockState.new(STATE_AIR, "minecraft:stone", .Fade, true))
+
+    let .Some(blob) = encode_world_data(wd) else { assert false; return }
+    let .Some(wd2) = decode_world_data(blob.view_of()) else { assert false; return }
+    assert wd2.copy_map.len() == 1u64 && wd2.undo_map.len() == 1u64
+    assert wd2.redprint_by_name.lookup("starter") == .Some(u1)
+    assert wd2.template_managers.len() == 1u64 && wd2.render_blocks.len() == 1u64
+
+    // Single-bit flip and truncation both fail closed.
+    assert decode_world_data(blob[0u64..(blob.len() - 1u64)]).is_none()
+    blob[10u64] = blob[10u64] ^ 1u8
+    assert decode_world_data(blob.view_of()).is_none()
+}
+
+test "net_proto_roundtrip_and_spoof_rejection" {
+    let p1: Vec<u8> = encode_c2s(.DestructionRanges { left: 2i32, right: 3i32, up: 4i32, down: 0i32, depth: 16i32 })
+    assert decode_c2s(p1.view_of()) is .Some(.DestructionRanges { depth: 16i32, .. })
+    // Spoofed depth 17 rejected.
+    p1[6u64] = 17u8
+    assert decode_c2s(p1.view_of()).is_none()
+    // Spoofed range 0 and 16 rejected.
+    let pr: [u8; 3] = [1u8, 6u8, 0u8]
+    assert decode_c2s(pr).is_none()
+    let pr2: [u8; 3] = [1u8, 6u8, 16u8]
+    assert decode_c2s(pr2).is_none()
+    // Spoofed relative paste 9999 rejected.
+    let rp: Vec<u8> = encode_c2s(.RelativePaste { offset: bpos(9999i32, 0i32, 0i32) })
+    assert decode_c2s(rp.view_of()).is_none()
+    // Spoofed TM slot 38 rejected.
+    let ts: Vec<u8> = encode_c2s(.TmSlotClick { pos: dpos(0i32, 0i32, 64i32, 0i32), slot: 38u8, action: 0u8 })
+    assert decode_c2s(ts.view_of()).is_none()
+    // Spoofed bad version & trailing bytes rejected.
+    let bad_v: [u8; 2] = [99u8, 1u8]
+    assert decode_c2s(bad_v).is_none()
+    let trail: [u8; 3] = [1u8, 1u8, 0u8]
+    assert decode_c2s(trail).is_none()
+    // Rate limiter.
+    let rb: RateBucket = RateBucket { window_tick: 0u64, count: 0u32 }
+    let i: u32 = 0u32
+    while i < RATE_MAX_PER_SEC { assert rate_allow(mut rb, 5u64); i += 1u32 }
+    assert !rate_allow(mut rb, 5u64)
+    assert rate_allow(mut rb, 25u64)
+    // ChunkAssembler rejects out-of-order and succeeds in-order.
+    let asm: ChunkAssembler = ChunkAssembler.new()
+    let u: Uuid128 = Uuid128 { hi: 1u64, lo: 2u64 }
+    let c0: [u8; 2] = [10u8, 20u8]
+    let c1: [u8; 2] = [30u8, 40u8]
+    assert asm.feed(u, u, 1u16, 2u16, "t", c1).is_none()
+    assert asm.feed(u, u, 0u16, 2u16, "t", c0).is_none()
+    let .Some((nm, full)) = asm.feed(u, u, 1u16, 2u16, "", c1) else { assert false; return }
+    assert nm == "t" && full.len() == 4u64 && full[3u64] == 40u8
+}
+
+test "simhost_building_energy_renderblock_undo_and_antidupe" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_selected_slot(sim, 1u64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        // Floor target at (0, 63, 4).
+        marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 4i32, T_DIRT)
+        // Give 0-FE Building Gadget + 10 stone in slot 1.
+        let gd: GadgetData = GadgetData.default()
+        gd.block_state = "minecraft:stone"
+        gd.set_mode(.Building, .VerticalColumn)
+        gd.range = 3i32
+        gd.anchor_pos = bpos(0i32, 63i32, 4i32)
+        gd.anchor_side = DIR_UP
+        gd.energy = 0i32
+        let m0: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_BUILDING) ?? 0u32
+        assert m0 != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_building", 1i64, m0))
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 1u16, t_stack("minecraft:stone", 10i64, 0u32))
+
+        let pctx: PlayerModeCtx = PlayerModeCtx {
+            player_id: 1u32, dim: 0i32, pos: marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 },
+            eye_height: 1.62f64, yaw: 0.0f32, pitch: 15.0f32, horiz_facing: DIR_SOUTH,
+            creative: false, may_build: true, is_server: true,
+        }
+        // 0 FE -> nothing queued, 10 stone preserved.
+        let s0: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .Building, s0, false)
+        assert srv.world.jobs.is_empty()
+        assert count_player_items(1u32, id_hash_str("minecraft:stone")) == 10u32
+
+        // Charge to 1000 FE, build 3-tall column (costs 150 FE + 3 stone).
+        gd.energy = 1000i32
+        gd.anchor_pos = bpos(0i32, 63i32, 4i32)
+        gd.anchor_side = DIR_UP
+        let m1: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_BUILDING) ?? 0u32
+        assert m1 != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_building", 1i64, m1))
+        let s1: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .Building, s1, false)
+        let after_gd: GadgetData = read_gadget_live(stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)))
+        assert after_gd.energy == 850i32
+        // First tick places RenderBlock at y=64.
+        server_tick_all(mut srv, mut cat)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 4i32) == T_RENDER_BLK
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 4i32) == T_STONE
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 4i32) == T_STONE
+        assert marrow.WorldRead.get_block(0i32, 0i32, 66i32, 4i32) == T_STONE
+        assert count_player_items(1u32, id_hash_str("minecraft:stone")) == 7u32
+
+        // Anti-dupe: swap y=66 from stone to cobble before undoing -> only 2 stone removed & refunded!
+        marrow.WorldWrite.set_block(0i32, 0i32, 66i32, 4i32, T_COBBLE)
+        let s2: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        handle_undo(mut srv, pctx, 0u16, .Building, s2)
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 4i32) == T_AIR
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 4i32) == T_AIR
+        assert marrow.WorldRead.get_block(0i32, 0i32, 66i32, 4i32) == T_COBBLE
+        assert count_player_items(1u32, id_hash_str("minecraft:stone")) == 9u32
+
+        // Creative-place -> switch to Survival -> undo MUST NOT refund free items!
+        let pctx_c: PlayerModeCtx = pctx
+        pctx_c.creative = true
+        let gd_c: GadgetData = read_gadget_live(stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)))
+        gd_c.range = 1i32
+        gd_c.anchor_pos = bpos(0i32, 63i32, 4i32)
+        gd_c.anchor_side = DIR_UP
+        let mc: u32 = intern_gadget_live(0u32, gd_c, true, DEF_MAX_POWER_BUILDING) ?? 0u32
+        assert mc != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_building", 1i64, mc))
+        handle_gadget_use(mut srv, mut cat, pctx_c, 0u16, .Building, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        let _ = t_tick_until_idle(mut srv, mut cat, 60u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 4i32) == T_STONE
+        handle_undo(mut srv, pctx, 0u16, .Building, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let _ = t_tick_until_idle(mut srv, mut cat, 60u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 4i32) == T_AIR
+        assert count_player_items(1u32, id_hash_str("minecraft:stone")) == 9u32
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_cut_paste_be_refusal_and_single_paste_conservation" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 2i32, T_STONE)
+        marrow.WorldWrite.set_block(0i32, 3i32, 64i32, 2i32, T_CHEST) // BE -> MUST stay untouched (GAP-BG2-01)!
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 2i32, T_BEDROCK) // unbreakable -> stays!
+        marrow.WorldWrite.set_block(0i32, 10i32, 63i32, 2i32, T_DIRT)
+
+        let gd: GadgetData = GadgetData.default()
+        gd.energy = 10_000i32
+        gd.copy_start = bpos(2i32, 64i32, 2i32)
+        gd.copy_end = bpos(4i32, 64i32, 2i32)
+        let m0: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_CUT_PASTE) ?? 0u32
+        assert m0 != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_cut_paste", 1i64, m0))
+        let pctx: PlayerModeCtx = PlayerModeCtx {
+            player_id: 1u32, dim: 0i32, pos: marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 },
+            eye_height: 1.62f64, yaw: 0.0f32, pitch: 0.0f32, horiz_facing: DIR_SOUTH,
+            creative: false, may_build: true, is_server: true,
+        }
+        let s0: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        cut_and_store(mut srv, pctx, 0u16, s0, mut gd)
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 2i32) == T_AIR
+        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 2i32) == T_CHEST
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 2i32) == T_BEDROCK
+
+        // Paste at (10, 64, 2) (anchored on (10, 63, 2)).
+        let gd2: GadgetData = read_gadget_live(stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)))
+        gd2.set_mode(.CutPaste, .Paste)
+        gd2.anchor_pos = bpos(10i32, 63i32, 2i32)
+        gd2.anchor_side = DIR_UP
+        let m1: u32 = intern_gadget_live(0u32, gd2, true, DEF_MAX_POWER_CUT_PASTE) ?? 0u32
+        assert m1 != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_cut_paste", 1i64, m1))
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .CutPaste, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        assert marrow.WorldRead.get_block(0i32, 10i32, 64i32, 2i32) == T_STONE
+        assert !srv.world.copy_map.contains(gd2.uuid)
+
+        // Attempt second paste with a cloned gadget UUID -> MUST NOT dupe!
+        gd2.anchor_pos = bpos(14i32, 63i32, 2i32)
+        marrow.WorldWrite.set_block(0i32, 14i32, 63i32, 2i32, T_DIRT)
+        let m2: u32 = intern_gadget_live(0u32, gd2, true, DEF_MAX_POWER_CUT_PASTE) ?? 0u32
+        assert m2 != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_cut_paste", 1i64, m2))
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .CutPaste, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        assert marrow.WorldRead.get_block(0i32, 14i32, 64i32, 2i32) == T_AIR
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_destruction_refusals_and_single_undo" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 5i32, T_STONE)
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 5i32, T_BEDROCK)
+        marrow.WorldWrite.set_block(0i32, -1i32, 64i32, 5i32, T_CHEST)
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 5i32, T_DOOR) // in #buildinggadgets2:deny
+
+        let gd: GadgetData = GadgetData.default()
+        gd.energy = 10_000i32
+        gd.left = 1i32; gd.right = 1i32; gd.up = 1i32; gd.down = 0i32; gd.depth = 1i32
+        gd.anchor_pos = bpos(0i32, 64i32, 5i32)
+        gd.anchor_side = DIR_NORTH
+        let m0: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_DESTRUCTION) ?? 0u32
+        assert m0 != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_destruction", 1i64, m0))
+        let pctx: PlayerModeCtx = PlayerModeCtx {
+            player_id: 1u32, dim: 0i32, pos: marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 },
+            eye_height: 1.62f64, yaw: 0.0f32, pitch: 0.0f32, horiz_facing: DIR_SOUTH,
+            creative: false, may_build: true, is_server: true,
+        }
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .Destruction, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 5i32) == T_AIR
+        assert marrow.WorldRead.get_block(0i32, 1i32, 64i32, 5i32) == T_BEDROCK
+        assert marrow.WorldRead.get_block(0i32, -1i32, 64i32, 5i32) == T_CHEST
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 5i32) == T_DOOR
+        // Undo restores stone once; breaking & undoing again does NOT restore a second time.
+        handle_undo(mut srv, pctx, 0u16, .Destruction, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 5i32) == T_STONE
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 5i32, T_AIR)
+        handle_undo(mut srv, pctx, 0u16, .Destruction, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 5i32) == T_AIR
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_template_manager_redprint_command_and_paste_sanitize" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_name(sim, 1u32, "Alex")
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        let tp: DimPos = dpos(0i32, 1i32, 64i32, 0i32)
+        srv.world.template_managers.insert(tp, TemplateManagerState.new())
+        srv.open_tm.insert(1u32, tp)
+
+        // Put paper in slot 1 via player inv quick-move.
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("minecraft:paper", 2i64, 0u32))
+        handle_tm_slot_click(mut srv, 1u32, tp, 2u8, TM_CLICK_QUICK)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 1i64
+
+        // Paste payload containing stone + bedrock (denied!) -> server sanitizes bedrock to air!
+        let raw_list: Vec<StatePos> = Vec.new<StatePos>()
+        raw_list.push(StatePos { state: "minecraft:stone", pos: bpos(0i32, 0i32, 0i32) })
+        raw_list.push(StatePos { state: "minecraft:bedrock", pos: bpos(1i32, 0i32, 0i32) })
+        let pw: Vec<u8> = encode_packed_wire(raw_list.view_of()) ?? Vec.new<u8>()
+        assert !pw.is_empty()
+        handle_tm_paste_bytes(mut srv, mut cat, 1u32, tp, "Sanitized", pw.view_of())
+        let tm: TemplateManagerState = match srv.world.template_managers.get_view(tp) {
+            .Some(v) => v.clone_tm(),
+            .None => TemplateManagerState.new(),
+        }
+        assert is_template_hash(tm.slot1.item_hash)
+        let g1: GadgetData = read_gadget_data_from_mcp1(tm.slot1.mcp1.view_of())
+        assert g1.template_name == "Sanitized"
+        let saved: Vec<StatePos> = match srv.world.copy_map.get_view(g1.uuid) {
+            .Some(v) => state_pos_vec_clone(v.view_of()),
+            .None => Vec.new<StatePos>(),
+        }
+        assert saved.len() == 2u64
+        assert saved[0u64].state == "minecraft:stone" && saved[1u64].state == "minecraft:air"
+
+        // Redprint command permission check: perm 0 denied for remove/give, perm 3 allowed.
+        let ru: Uuid128 = srv_next_uuid(mut srv)
+        let rl: Vec<StatePos> = Vec.new<StatePos>()
+        rl.push(StatePos { state: "minecraft:stone", pos: ZERO_POS })
+        srv.world.copy_map.insert(ru, move rl)
+        srv.world.te_map.insert(ru, Vec.new<TagPos>())
+        assert srv.world.add_redprint(ru, "base1")
+        assert handle_bg2_command(mut srv, marrow.CommandEvent { sender_id: 1u32, text: "/buildinggadgets2 redprints remove base1", perm_level: 0u8 })
+        assert srv.world.redprint_by_name.contains("base1")
+        assert handle_bg2_command(mut srv, marrow.CommandEvent { sender_id: 1u32, text: "/buildinggadgets2 redprints give base1 Alex", perm_level: 3u8 })
+        // Check Alex received a redprint in slot 1.
+        assert is_redprint_hash(marrow.WorldRead.player_slot_get(1u32, 1u16).key.bits)
+        assert handle_bg2_command(mut srv, marrow.CommandEvent { sender_id: 1u32, text: "/buildinggadgets2 redprints remove base1", perm_level: 3u8 })
+        assert !srv.world.redprint_by_name.contains("base1")
+
+        // Out-of-reach TM packet ignored.
+        let far: DimPos = dpos(0i32, 50i32, 64i32, 0i32)
+        srv.world.template_managers.insert(far, TemplateManagerState.new())
+        assert !tm_still_valid(srv, 1u32, far)
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_500_step_randomized_conservation_fuzz" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        srv.cfg.building_cost = 0i32
+        srv.cfg.cutpaste_cost = 0i32
+        let cat: BlockCatalog = BlockCatalog.new()
+        let stone_h: u64 = id_hash_str("minecraft:stone")
+        let initial_stone: u32 = 32u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 1u16, t_stack("minecraft:stone", initial_stone.to_i64(), 0u32))
+        // Floor of dirt at y=63 for x in 0..4, z in 4..8.
+        let fx: i32 = 0i32
+        while fx < 4i32 {
+            let fz: i32 = 4i32
+            while fz < 8i32 {
+                marrow.WorldWrite.set_block(0i32, fx, 63i32, fz, T_DIRT)
+                fz += 1i32
+            }
+            fx += 1i32
+        }
+        let gd: GadgetData = GadgetData.default()
+        gd.block_state = "minecraft:stone"
+        gd.set_mode(.Building, .VerticalColumn)
+        gd.range = 2i32
+        let m0: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_BUILDING) ?? 0u32
+        assert m0 != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_building", 1i64, m0))
+
+        let pctx: PlayerModeCtx = PlayerModeCtx {
+            player_id: 1u32, dim: 0i32, pos: marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 },
+            eye_height: 1.62f64, yaw: 0.0f32, pitch: 0.0f32, horiz_facing: DIR_SOUTH,
+            creative: false, may_build: true, is_server: true,
+        }
+        let rng: u64 = 0xC0FF_EE12_3456_789Au64
+        let step: u32 = 0u32
+        while step < 500u32 {
+            rng = splitmix64(rng)
+            let op: u64 = rng % 5u64
+            if op == 0u64 || op == 1u64 {
+                let x: i32 = ((rng >> 8u64) % 4u64).to_i32()
+                let z: i32 = 4i32 + ((rng >> 16u64) % 4u64).to_i32()
+                let r: i32 = 1i32 + ((rng >> 24u64) % 3u64).to_i32()
+                let cur_s: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+                let cg: GadgetData = read_gadget_live(stack_meta_id(cur_s))
+                cg.range = r
+                cg.anchor_pos = bpos(x, 63i32, z)
+                cg.anchor_side = DIR_UP
+                if save_gadget_to_slot(1u32, 0u16, cur_s, cg, true, DEF_MAX_POWER_BUILDING) is .Some(ns) {
+                    handle_gadget_use(mut srv, mut cat, pctx, 0u16, .Building, ns, false)
+                }
+            } else if op == 2u64 {
+                let cur_s: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+                handle_undo(mut srv, pctx, 0u16, .Building, cur_s)
+            } else {
+                server_tick_all(mut srv, mut cat)
+            }
+            // Conservation invariant: inv_stone + world_stone + in_flight_render_block_stone == initial_stone!
+            let inv_n: u32 = count_player_items(1u32, stone_h)
+            let world_n: u32 = 0u32
+            let wx: i32 = 0i32
+            while wx < 4i32 {
+                let wz: i32 = 4i32
+                while wz < 8i32 {
+                    let wy: i32 = 64i32
+                    while wy <= 67i32 {
+                        if marrow.WorldRead.get_block(0i32, wx, wy, wz) == T_STONE {
+                            world_n += 1u32
+                        }
+                        wy += 1i32
+                    }
+                    wz += 1i32
+                }
+                wx += 1i32
+            }
+            let rb_n: u32 = 0u32
+            let rbk: [DimPos] = srv.world.render_blocks.keys_view()
+            let ri: u64 = 0u64
+            while ri < rbk.len() {
+                if srv.world.render_blocks.get_view(rbk[ri]) is .Some(rb) {
+                    if rb.target_state == "minecraft:stone" { rb_n += 1u32 }
+                }
+                ri += 1u64
+            }
+            assert inv_n + world_n + rb_n == initial_stone
+            step += 1u32
+        }
+        let _ = t_tick_until_idle(mut srv, mut cat, 100u32)
+        assert srv.world.render_blocks.is_empty()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "item_action_ignores_non_plain_use_flags" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let flags_list: [u32; 8] = [
+        marrow.EV_FLAG_ENTITY_INTERACT,
+        marrow.EV_FLAG_ITEM_FINISH_USE,
+        marrow.EV_FLAG_ITEM_USE_TICK,
+        marrow.EV_FLAG_ITEM_RELEASE_USE,
+        marrow.EV_FLAG_ITEM_STACK_ON_ME,
+        marrow.EV_FLAG_ITEM_STACK_ON_OTHER,
+        marrow.EV_FLAG_ITEM_CRAFTED,
+        marrow.EV_FLAG_USE_FIRST,
+    ]
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let gd: GadgetData = GadgetData.default()
+        gd.block_state = "minecraft:stone"
+        gd.set_mode(.Building, .VerticalColumn)
+        gd.range = 1i32
+        gd.energy = 1000i32
+        gd.anchor_pos = bpos(0i32, 63i32, 4i32)
+        gd.anchor_side = DIR_UP
+        let m0: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_BUILDING) ?? 0u32
+        assert m0 != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_building", 1i64, m0))
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 1u16, t_stack("minecraft:stone", 5i64, 0u32))
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let ev: marrow.EventContext = marrow.event_context_empty()
+            ev.player_id = 1u32
+            ev.item_hash = bg2_hash(ITM_GADGET_BUILDING)
+            ev.flags = flags_list[i]
+            marrow.sim_set_event_context(sim, ev)
+            on_item_action()
+            i += 1u64
+        }
+        // Energy and anchor must be completely untouched!
+        let after: GadgetData = read_gadget_live(stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)))
+        assert after.energy == 1000i32 && after.anchor_pos == bpos(0i32, 63i32, 4i32)
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "material_list_all_six_sort_modes" {
+    let v: Vec<MaterialEntry> = Vec.new<MaterialEntry>()
+    v.push(MaterialEntry { item_hash: 1u64, item_id: "minecraft:stone", name: "Stone", required: 10u32, available: 10u32 })
+    v.push(MaterialEntry { item_hash: 2u64, item_id: "minecraft:dirt", name: "Dirt", required: 4u32, available: 1u32 })
+    v.push(MaterialEntry { item_hash: 3u64, item_id: "minecraft:oak_planks", name: "Oak Planks", required: 20u32, available: 5u32 })
+    sort_material_entries(mut v, .NameAsc)
+    assert v[0u64].name == "Dirt" && v[2u64].name == "Stone"
+    sort_material_entries(mut v, .NameDesc)
+    assert v[0u64].name == "Stone" && v[2u64].name == "Dirt"
+    sort_material_entries(mut v, .RequiredAsc)
+    assert v[0u64].required == 4u32 && v[2u64].required == 20u32
+    sort_material_entries(mut v, .RequiredDesc)
+    assert v[0u64].required == 20u32 && v[2u64].required == 4u32
+    sort_material_entries(mut v, .MissingAsc)
+    assert v[0u64].missing() == 0u32 && v[2u64].missing() == 15u32
+    sort_material_entries(mut v, .MissingDesc)
+    assert v[0u64].missing() == 15u32 && v[2u64].missing() == 0u32
+}
+test "simhost_copy_paste_rotate_and_relative_offset" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        // 2x1x1 bar of oak_log[axis=x] at (0,64,0) and (1,64,0).
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, T_LOG_X)
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 0i32, T_LOG_X)
+        marrow.WorldWrite.set_block(0i32, 8i32, 63i32, 8i32, T_DIRT)
+
+        let gd: GadgetData = GadgetData.default()
+        gd.energy = 5000i32
+        gd.copy_start = bpos(0i32, 64i32, 0i32)
+        gd.copy_end = bpos(1i32, 64i32, 0i32)
+        copy_and_store(mut srv, mut cat, 1u32, 0i32, mut gd)
+        let m0: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_COPY_PASTE) ?? 0u32
+        assert m0 != 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_copy_paste", 1i64, m0))
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 1u16, t_stack("minecraft:oak_log", 4i64, 0u32))
+
+        // Rotate 90 CW: (1,0,0) -> (0,0,1), axis=x -> axis=z.
+        handle_rotate(mut srv, 1u32, 0u16, .CopyPaste, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let gd2: GadgetData = read_gadget_live(stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)))
+        gd2.set_mode(.CopyPaste, .Paste)
+        gd2.relative_paste = bpos(0i32, 1i32, 0i32)
+        gd2.anchor_pos = bpos(8i32, 63i32, 8i32)
+        gd2.anchor_side = DIR_UP
+        let m1: u32 = intern_gadget_live(0u32, gd2, true, DEF_MAX_POWER_COPY_PASTE) ?? 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_copy_paste", 1i64, m1))
+        let pctx: PlayerModeCtx = PlayerModeCtx {
+            player_id: 1u32, dim: 0i32, pos: marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 },
+            eye_height: 1.62f64, yaw: 0.0f32, pitch: 0.0f32, horiz_facing: DIR_SOUTH,
+            creative: false, may_build: true, is_server: true,
+        }
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .CopyPaste, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        // Origin = (8, 63+1+1, 8) = (8, 65, 8) and rotated second block = (8, 65, 9).
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 8i32) == T_LOG_Z
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 9i32) == T_LOG_Z
+        assert count_player_items(1u32, id_hash_str("minecraft:oak_log")) == 2u32
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_exchanging_double_slab_cost_and_nether_water" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        // Double slab requires 2 oak_slab items (1 is refused, 2 succeeds).
+        marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 3i32, T_DIRT)
+        let gd: GadgetData = GadgetData.default()
+        gd.block_state = "minecraft:oak_slab[type=double,waterlogged=false]"
+        gd.set_mode(.Building, .VerticalColumn)
+        gd.range = 1i32
+        gd.energy = 1000i32
+        gd.anchor_pos = bpos(0i32, 63i32, 3i32)
+        gd.anchor_side = DIR_UP
+        let m0: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_BUILDING) ?? 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_building", 1i64, m0))
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 1u16, t_stack("minecraft:oak_slab", 1i64, 0u32))
+        let pctx: PlayerModeCtx = PlayerModeCtx {
+            player_id: 1u32, dim: 0i32, pos: marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 },
+            eye_height: 1.62f64, yaw: 0.0f32, pitch: 0.0f32, horiz_facing: DIR_SOUTH,
+            creative: false, may_build: true, is_server: true,
+        }
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .Building, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        assert srv.world.jobs.is_empty()
+        assert count_player_items(1u32, id_hash_str("minecraft:oak_slab")) == 1u32
+
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 1u16, t_stack("minecraft:oak_slab", 2i64, 0u32))
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_building", 1i64, m0))
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .Building, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        let _ = t_tick_until_idle(mut srv, mut cat, 60u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 3i32) == T_SLAB_DBL
+        assert count_player_items(1u32, id_hash_str("minecraft:oak_slab")) == 0u32
+
+        // Water placement in Overworld consumes water_bucket -> returns empty bucket; Nether rejects!
+        let gdw: GadgetData = GadgetData.default()
+        gdw.block_state = "minecraft:water[level=0]"
+        gdw.set_mode(.Building, .VerticalColumn)
+        gdw.range = 1i32
+        gdw.energy = 1000i32
+        gdw.anchor_pos = bpos(2i32, 63i32, 3i32)
+        gdw.anchor_side = DIR_UP
+        marrow.WorldWrite.set_block(0i32, 2i32, 63i32, 3i32, T_DIRT)
+        let mw: u32 = intern_gadget_live(0u32, gdw, true, DEF_MAX_POWER_BUILDING) ?? 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_building", 1i64, mw))
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 2u16, t_stack("minecraft:water_bucket", 1i64, 0u32))
+        let pctx_n: PlayerModeCtx = pctx
+        pctx_n.dim = -1i32
+        handle_gadget_use(mut srv, mut cat, pctx_n, 0u16, .Building, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        assert srv.world.jobs.is_empty()
+        assert count_player_items(1u32, id_hash_str("minecraft:water_bucket")) == 1u32
+
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_building", 1i64, mw))
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .Building, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        let _ = t_tick_until_idle(mut srv, mut cat, 60u32)
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 3i32) == T_WATER_SRC
+        assert count_player_items(1u32, id_hash_str("minecraft:water_bucket")) == 0u32
+        assert count_player_items(1u32, id_hash_str("minecraft:bucket")) == 1u32
+
+        // Flowing water is invalid.
+        assert !is_valid_block_state(mut cat, T_WATER_FLOW)
+        assert is_valid_block_state(mut cat, T_WATER_SRC)
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_renderblock_snap_40_ticks_and_reload_resume" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        let dp: DimPos = dpos(0i32, 3i32, 64i32, 3i32)
+        marrow.WorldWrite.set_block(0i32, 3i32, 64i32, 3i32, T_RENDER_BLK)
+        srv.world.render_blocks.insert(dp, RenderBlockState.new(STATE_AIR, "minecraft:stone", .Snap, true))
+        // Advance 15 ticks, save, reload into a fresh ServerState, and verify it finishes at tick 40!
+        let i: u32 = 0u32
+        while i < 15u32 { server_tick_all(mut srv, mut cat); i += 1u32 }
+        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 3i32) == T_RENDER_BLK
+        let blob: Vec<u8> = encode_world_data(srv.world) ?? Vec.new<u8>()
+        assert !blob.is_empty()
+        let srv2: ServerState = ServerState.new()
+        srv2.world = decode_world_data(blob.view_of()) ?? Bg2WorldData.new()
+        assert srv2.world.render_blocks.len() == 1u64
+        let rem_ticks: u32 = t_tick_until_idle(mut srv2, mut cat, 60u32)
+        assert rem_ticks == 25u32
+        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 3i32) == T_STONE
+        assert srv2.world.render_blocks.is_empty()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_tm_save_load_and_redprint_mismatch_refusal" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let tp: DimPos = dpos(0i32, 1i32, 64i32, 0i32)
+        let gu: Uuid128 = srv_next_uuid(mut srv)
+        let bl: Vec<StatePos> = Vec.new<StatePos>()
+        bl.push(StatePos { state: "minecraft:stone", pos: ZERO_POS })
+        srv.world.copy_map.insert(gu, move bl)
+        let g0: GadgetData = GadgetData.default()
+        g0.uuid = gu
+        g0.copy_uuid = srv_next_uuid(mut srv)
+        let m0: u32 = intern_gadget_live(0u32, g0, true, DEF_MAX_POWER_COPY_PASTE) ?? 0u32
+        let s0: SavedStack = saved_stack_from_live(t_stack("buildinggadgets2:gadget_copy_paste", 1i64, m0)) ?? SavedStack.empty()
+        let s1: SavedStack = SavedStack { item_hash: id_hash_str("minecraft:paper"), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+        srv.world.template_managers.insert(tp, TemplateManagerState { slot0: move s0, slot1: move s1 })
+        srv.open_tm.insert(1u32, tp)
+
+        // Save CopyPaste -> paper becomes Template "Wall".
+        handle_tm_update(mut srv, 1u32, tp, 0u8, "Wall")
+        let tm1: TemplateManagerState = match srv.world.template_managers.get_view(tp) {
+            .Some(v) => v.clone_tm(),
+            .None => TemplateManagerState.new(),
+        }
+        assert is_template_hash(tm1.slot1.item_hash)
+
+        // Put a CutPaste gadget in slot 0 and try to Load a Template onto it -> MUST refuse!
+        let cut_ss: SavedStack = SavedStack { item_hash: bg2_hash(ITM_GADGET_CUT_PASTE), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+        tm1.slot0 = move cut_ss
+        srv.world.template_managers.insert(tp, move tm1)
+        handle_tm_update(mut srv, 1u32, tp, 1u8, "")
+        let tm2: TemplateManagerState = match srv.world.template_managers.get_view(tp) {
+            .Some(v) => v.clone_tm(),
+            .None => TemplateManagerState.new(),
+        }
+        let cut_gd: GadgetData = read_gadget_data_from_mcp1(tm2.slot0.mcp1.view_of())
+        assert uuid_is_nil(cut_gd.copy_uuid)
+
+        // Save CopyPaste -> Redprint, then Load Redprint -> CutPaste (consumes Redprint!).
+        let rp_ss: SavedStack = SavedStack { item_hash: bg2_hash(ITM_REDPRINT), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+        let cp_ss: SavedStack = saved_stack_from_live(t_stack("buildinggadgets2:gadget_copy_paste", 1i64, m0)) ?? SavedStack.empty()
+        tm2.slot0 = move cp_ss
+        tm2.slot1 = move rp_ss
+        srv.world.template_managers.insert(tp, move tm2)
+        handle_tm_update(mut srv, 1u32, tp, 0u8, "rp_wall")
+        assert srv.world.redprint_by_name.contains("rp_wall")
+
+        let tm3: TemplateManagerState = match srv.world.template_managers.get_view(tp) {
+            .Some(v) => v.clone_tm(),
+            .None => TemplateManagerState.new(),
+        }
+        tm3.slot0 = SavedStack { item_hash: bg2_hash(ITM_GADGET_CUT_PASTE), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+        srv.world.template_managers.insert(tp, move tm3)
+        handle_tm_update(mut srv, 1u32, tp, 1u8, "")
+        let tm4: TemplateManagerState = match srv.world.template_managers.get_view(tp) {
+            .Some(v) => v.clone_tm(),
+            .None => TemplateManagerState.new(),
+        }
+        assert tm4.slot1.is_empty()
+        let loaded_cut: GadgetData = read_gadget_data_from_mcp1(tm4.slot0.mcp1.view_of())
+        assert !uuid_is_nil(loaded_cut.copy_uuid)
+        assert srv.world.te_map.contains(loaded_cut.uuid)
+    }
+    marrow.sim_close(move sim)
+}

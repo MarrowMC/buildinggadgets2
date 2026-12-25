@@ -1,0 +1,159 @@
+namespace buildinggadgets2
+
+// Common configuration matching all 11 integer entries in upstream `Config.java`.
+
+/// Minimum allowed `general.rayTraceRange`.
+pub const CFG_RAYTRACE_MIN: i32 = 1i32
+
+/// Maximum allowed `general.rayTraceRange`.
+pub const CFG_RAYTRACE_MAX: i32 = 64i32
+
+/// Maximum allowed power/cost integer (`Integer.MAX_VALUE`).
+pub const CFG_POWER_MAX: i32 = 2_147_483_647i32
+
+/// Common configuration for Building Gadgets 2 (mirrors upstream `Config.java`).
+@derive(Copy, Eq)
+pub struct Bg2Config {
+    /// Maximum distance in blocks a gadget can raytrace (`1..=64`, default `32`).
+    pub raytrace_range: i32
+    /// Maximum FE stored in a Building Gadget (`0..=INT_MAX`, default `500000`).
+    pub building_max_power: i32
+    /// Base FE cost per block placed by a Building Gadget (`0..=INT_MAX`, default `50`).
+    pub building_cost: i32
+    /// Maximum FE stored in an Exchanging Gadget (`0..=INT_MAX`, default `500000`).
+    pub exchanging_max_power: i32
+    /// Base FE cost per block exchanged (`0..=INT_MAX`, default `100`).
+    pub exchanging_cost: i32
+    /// Maximum FE stored in a Cut Paste Gadget (`0..=INT_MAX`, default `5000000`).
+    pub cutpaste_max_power: i32
+    /// Base FE cost per block (checked on cut, charged on paste; default `50`).
+    pub cutpaste_cost: i32
+    /// Maximum FE stored in a Copy Paste Gadget (`0..=INT_MAX`, default `1000000`).
+    pub copypaste_max_power: i32
+    /// Base FE cost per block pasted (copy is free; default `50`).
+    pub copypaste_cost: i32
+    /// Maximum FE stored in a Destruction Gadget (`0..=INT_MAX`, default `2000000`).
+    pub destruction_max_power: i32
+    /// Base FE cost per block destroyed (default `50`).
+    pub destruction_cost: i32
+}
+
+/// Returns upstream-default `Bg2Config` values.
+@budget(max_heap_allocs: 0)
+pub fn Bg2Config.default() -> Bg2Config {
+    Bg2Config {
+        raytrace_range: DEF_RAYTRACE_RANGE,
+        building_max_power: DEF_MAX_POWER_BUILDING,
+        building_cost: DEF_COST_BUILDING,
+        exchanging_max_power: DEF_MAX_POWER_EXCHANGING,
+        exchanging_cost: DEF_COST_EXCHANGING,
+        cutpaste_max_power: DEF_MAX_POWER_CUT_PASTE,
+        cutpaste_cost: DEF_COST_CUT_PASTE,
+        copypaste_max_power: DEF_MAX_POWER_COPY_PASTE,
+        copypaste_cost: DEF_COST_COPY_PASTE,
+        destruction_max_power: DEF_MAX_POWER_DESTRUCTION,
+        destruction_cost: DEF_COST_DESTRUCTION,
+    }
+}
+
+/// Clamps every field of `cfg` into its valid upstream range.
+@budget(max_heap_allocs: 0)
+pub fn Bg2Config.clamped(cfg: Bg2Config) -> Bg2Config {
+    Bg2Config {
+        raytrace_range: clamp_i32(cfg.raytrace_range, CFG_RAYTRACE_MIN, CFG_RAYTRACE_MAX),
+        building_max_power: clamp_i32(cfg.building_max_power, 0i32, CFG_POWER_MAX),
+        building_cost: clamp_i32(cfg.building_cost, 0i32, CFG_POWER_MAX),
+        exchanging_max_power: clamp_i32(cfg.exchanging_max_power, 0i32, CFG_POWER_MAX),
+        exchanging_cost: clamp_i32(cfg.exchanging_cost, 0i32, CFG_POWER_MAX),
+        cutpaste_max_power: clamp_i32(cfg.cutpaste_max_power, 0i32, CFG_POWER_MAX),
+        cutpaste_cost: clamp_i32(cfg.cutpaste_cost, 0i32, CFG_POWER_MAX),
+        copypaste_max_power: clamp_i32(cfg.copypaste_max_power, 0i32, CFG_POWER_MAX),
+        copypaste_cost: clamp_i32(cfg.copypaste_cost, 0i32, CFG_POWER_MAX),
+        destruction_max_power: clamp_i32(cfg.destruction_max_power, 0i32, CFG_POWER_MAX),
+        destruction_cost: clamp_i32(cfg.destruction_cost, 0i32, CFG_POWER_MAX),
+    }
+}
+
+/// Returns the configured maximum FE capacity for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn Bg2Config.energy_max(cfg: Bg2Config, kind: GadgetKind) -> i32 {
+    match kind {
+        .Building => cfg.building_max_power,
+        .Exchanging => cfg.exchanging_max_power,
+        .CopyPaste => cfg.copypaste_max_power,
+        .CutPaste => cfg.cutpaste_max_power,
+        .Destruction => cfg.destruction_max_power,
+    }
+}
+
+/// Returns the configured per-block FE cost for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn Bg2Config.energy_cost(cfg: Bg2Config, kind: GadgetKind) -> i32 {
+    match kind {
+        .Building => cfg.building_cost,
+        .Exchanging => cfg.exchanging_cost,
+        .CopyPaste => cfg.copypaste_cost,
+        .CutPaste => cfg.cutpaste_cost,
+        .Destruction => cfg.destruction_cost,
+    }
+}
+
+/// Clamps `v` to `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Parses a decimal `i32` config value clamped to `[lo, hi]`, returning `fallback` on empty or malformed text.
+pub fn parse_cfg_i32(raw: str, fallback: i32, lo: i32, hi: i32) -> i32 {
+    let t: str = raw.trim()
+    if t.is_empty() { return fallback }
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(v) = parsed else { return fallback }
+    if v < lo.to_i64() {
+        lo
+    } else if v > hi.to_i64() {
+        hi
+    } else {
+        v.to_i32()
+    }
+}
+
+/// Loads `Bg2Config` from `marrow.Save` keys using upstream defaults as fallbacks.
+pub fn load_config() -> Bg2Config needs { marrow.Save } {
+    let d: Bg2Config = Bg2Config.default()
+    Bg2Config {
+        raytrace_range: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.general.rayTraceRange", ""), d.raytrace_range, CFG_RAYTRACE_MIN, CFG_RAYTRACE_MAX),
+        building_max_power: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.building_gadget.maxPower", ""), d.building_max_power, 0i32, CFG_POWER_MAX),
+        building_cost: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.building_gadget.baseCost", ""), d.building_cost, 0i32, CFG_POWER_MAX),
+        exchanging_max_power: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.exchanging_gadget.maxPower", ""), d.exchanging_max_power, 0i32, CFG_POWER_MAX),
+        exchanging_cost: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.exchanging_gadget.baseCost", ""), d.exchanging_cost, 0i32, CFG_POWER_MAX),
+        cutpaste_max_power: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.cutpaste_gadget.maxPower", ""), d.cutpaste_max_power, 0i32, CFG_POWER_MAX),
+        cutpaste_cost: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.cutpaste_gadget.baseCost", ""), d.cutpaste_cost, 0i32, CFG_POWER_MAX),
+        copypaste_max_power: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.copypaste_gadget.maxPower", ""), d.copypaste_max_power, 0i32, CFG_POWER_MAX),
+        copypaste_cost: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.copypaste_gadget.baseCost", ""), d.copypaste_cost, 0i32, CFG_POWER_MAX),
+        destruction_max_power: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.destruction_gadget.maxPower", ""), d.destruction_max_power, 0i32, CFG_POWER_MAX),
+        destruction_cost: parse_cfg_i32(marrow.Save.cfg_get("buildinggadgets2.power.destruction_gadget.baseCost", ""), d.destruction_cost, 0i32, CFG_POWER_MAX),
+    }
+}
+
+/// Persists `cfg` (clamped) to `marrow.Save` config keys.
+pub fn save_config(cfg: Bg2Config) needs { marrow.Save } {
+    let c: Bg2Config = cfg.clamped()
+    marrow.Save.cfg_set("buildinggadgets2.general.rayTraceRange", "${c.raytrace_range}")
+    marrow.Save.cfg_set("buildinggadgets2.power.building_gadget.maxPower", "${c.building_max_power}")
+    marrow.Save.cfg_set("buildinggadgets2.power.building_gadget.baseCost", "${c.building_cost}")
+    marrow.Save.cfg_set("buildinggadgets2.power.exchanging_gadget.maxPower", "${c.exchanging_max_power}")
+    marrow.Save.cfg_set("buildinggadgets2.power.exchanging_gadget.baseCost", "${c.exchanging_cost}")
+    marrow.Save.cfg_set("buildinggadgets2.power.cutpaste_gadget.maxPower", "${c.cutpaste_max_power}")
+    marrow.Save.cfg_set("buildinggadgets2.power.cutpaste_gadget.baseCost", "${c.cutpaste_cost}")
+    marrow.Save.cfg_set("buildinggadgets2.power.copypaste_gadget.maxPower", "${c.copypaste_max_power}")
+    marrow.Save.cfg_set("buildinggadgets2.power.copypaste_gadget.baseCost", "${c.copypaste_cost}")
+    marrow.Save.cfg_set("buildinggadgets2.power.destruction_gadget.maxPower", "${c.destruction_max_power}")
+    marrow.Save.cfg_set("buildinggadgets2.power.destruction_gadget.baseCost", "${c.destruction_cost}")
+}

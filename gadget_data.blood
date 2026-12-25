@@ -1,0 +1,759 @@
+namespace buildinggadgets2
+
+// Per-item `MCP1` component state for gadgets, templates, and redprints
+// (mirrors `BG2DataComponents` and `GadgetNBT`), plus canonical `marrow:energy`
+// and `marrow:bar` encoding and tooltip formatting helpers.
+
+/// Wire magic for `buildinggadgets2:data` (`"BG2G"`).
+priv const GD_MAGIC: u32 = 0x4732_4742u32
+
+/// Wire version for `buildinggadgets2:data`.
+priv const GD_VERSION: u8 = 1u8
+
+/// Maximum serialized `block_state` string length stored on a gadget.
+pub const MAX_STATE_NAME_BYTES: u64 = 512u64
+
+/// Bit inside `GadgetData.toggles` marking that `PasteReplace` was explicitly set.
+priv const TOGGLE_PASTE_REPLACE_SET: u8 = 1u8 << 7u8
+
+/// All item-stored data components for a gadget, template, or redprint.
+pub struct GadgetData {
+    /// Unique persistent gadget/template/redprint UUID (`UUID_NIL` if unassigned).
+    pub uuid: Uuid128
+    /// Revision UUID identifying the current copy/cut snapshot (`UUID_NIL` if none).
+    pub copy_uuid: Uuid128
+    /// Active mode discriminant (`mode_to_u8`).
+    pub mode: ModeId
+    /// Whether `mode` was explicitly set (otherwise `default_mode_for(kind)` applies).
+    pub has_mode: bool
+    /// Active `RenderBlock` animation style.
+    pub render_type: RenderType
+    /// Tool range (`1..=15`, default `1`).
+    pub range: i32
+    /// Packed `ToggleSetting` bits (`0..6`) plus `TOGGLE_PASTE_REPLACE_SET` (`7`).
+    pub toggles: u8
+    /// Whether `bound_pos` is set.
+    pub has_bound: bool
+    /// Bound inventory dimension and block position.
+    pub bound_pos: DimPos
+    /// Bound inventory face (`0..=5`, or `DIR_NONE`).
+    pub bind_dir: u8
+    /// Anchored block position (`NULL_POS` when unset).
+    pub anchor_pos: BlockPos
+    /// Anchored hit face (`0..=5`, or `DIR_NONE`).
+    pub anchor_side: u8
+    /// Anchored relative block offsets (for Building and Exchanging gadgets).
+    pub anchor_list: Vec<BlockPos>
+    /// Copy/Cut start corner (`NULL_POS` when unset).
+    pub copy_start: BlockPos
+    /// Copy/Cut end corner (`NULL_POS` when unset).
+    pub copy_end: BlockPos
+    /// Relative paste offset (default `0, 0, 0`).
+    pub relative_paste: BlockPos
+    /// Destruction Gadget left extension (`0..=16`).
+    pub left: i32
+    /// Destruction Gadget right extension (`0..=16`).
+    pub right: i32
+    /// Destruction Gadget up extension (`0..=16`).
+    pub up: i32
+    /// Destruction Gadget down extension (`0..=16`).
+    pub down: i32
+    /// Destruction Gadget depth (`0..=16`).
+    pub depth: i32
+    /// Selected canonical block-state string (`""` or `"minecraft:air"` when unset).
+    pub block_state: str
+    /// Template or redprint display name (`""` when unset).
+    pub template_name: str
+    /// Ordered undo-operation UUID stack (oldest first, newest last, cap `MAX_UNDO_LIST`).
+    pub undo_list: Vec<Uuid128>
+    /// Stored FE energy (mirrored in canonical `marrow:energy` `MCP1` component).
+    pub energy: i32
+}
+
+/// Returns a default `GadgetData` with no UUID, no energy, and `range = 1`.
+pub fn GadgetData.default() -> GadgetData {
+    GadgetData {
+        uuid: UUID_NIL,
+        copy_uuid: UUID_NIL,
+        mode: .BuildToMe,
+        has_mode: false,
+        render_type: .Grow,
+        range: 1i32,
+        toggles: 0u8,
+        has_bound: false,
+        bound_pos: dpos(0i32, 0i32, 0i32, 0i32),
+        bind_dir: DIR_NONE,
+        anchor_pos: NULL_POS,
+        anchor_side: DIR_NONE,
+        anchor_list: Vec.new<BlockPos>(),
+        copy_start: NULL_POS,
+        copy_end: NULL_POS,
+        relative_paste: ZERO_POS,
+        left: 0i32,
+        right: 0i32,
+        up: 0i32,
+        down: 0i32,
+        depth: 0i32,
+        block_state: "",
+        template_name: "",
+        undo_list: Vec.new<Uuid128>(),
+        energy: 0i32,
+    }
+}
+
+/// Clones a `GadgetData`.
+pub fn GadgetData.clone_data(d: GadgetData) -> GadgetData {
+    let al: Vec<BlockPos> = Vec.with_capacity<BlockPos>(d.anchor_list.len())
+    let i: u64 = 0u64
+    while i < d.anchor_list.len() {
+        al.push(d.anchor_list[i])
+        i += 1u64
+    }
+    let ul: Vec<Uuid128> = Vec.with_capacity<Uuid128>(d.undo_list.len())
+    let j: u64 = 0u64
+    while j < d.undo_list.len() {
+        ul.push(d.undo_list[j])
+        j += 1u64
+    }
+    GadgetData {
+        uuid: d.uuid,
+        copy_uuid: d.copy_uuid,
+        mode: d.mode,
+        has_mode: d.has_mode,
+        render_type: d.render_type,
+        range: d.range,
+        toggles: d.toggles,
+        has_bound: d.has_bound,
+        bound_pos: d.bound_pos,
+        bind_dir: d.bind_dir,
+        anchor_pos: d.anchor_pos,
+        anchor_side: d.anchor_side,
+        anchor_list: move al,
+        copy_start: d.copy_start,
+        copy_end: d.copy_end,
+        relative_paste: d.relative_paste,
+        left: d.left,
+        right: d.right,
+        up: d.up,
+        down: d.down,
+        depth: d.depth,
+        block_state: d.block_state.clone(),
+        template_name: d.template_name.clone(),
+        undo_list: move ul,
+        energy: d.energy,
+    }
+}
+
+/// Returns the effective `ModeId` for `d` on gadget `kind`.
+@budget(max_heap_allocs: 0)
+pub fn GadgetData.effective_mode(d: GadgetData, kind: GadgetKind) -> ModeId {
+    if d.has_mode && mode_allowed_for(kind, d.mode) {
+        d.mode
+    } else {
+        default_mode_for(kind)
+    }
+}
+
+/// Sets the active mode on `d` if allowed for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn GadgetData.set_mode(mut d: GadgetData, kind: GadgetKind, m: ModeId) {
+    if mode_allowed_for(kind, m) {
+        d.mode = m
+        d.has_mode = true
+    }
+}
+
+/// Reads toggle `s` on `d` (without `CutPaste` default override; use `paste_replace` for that).
+@budget(max_heap_allocs: 0)
+pub fn GadgetData.get_toggle(d: GadgetData, s: ToggleSetting) -> bool {
+    (d.toggles & toggle_bit(s)) != 0u8
+}
+
+/// Reads `PasteReplace`, defaulting to `true` for `CutPaste` and `false` otherwise (matching upstream).
+@budget(max_heap_allocs: 0)
+pub fn GadgetData.paste_replace(d: GadgetData, kind: GadgetKind) -> bool {
+    if (d.toggles & TOGGLE_PASTE_REPLACE_SET) == 0u8 {
+        return kind == .CutPaste
+    }
+    (d.toggles & toggle_bit(.PasteReplace)) != 0u8
+}
+
+/// Sets toggle `s` to `val`.
+@budget(max_heap_allocs: 0)
+pub fn GadgetData.set_toggle(mut d: GadgetData, s: ToggleSetting, val: bool) {
+    let bit: u8 = toggle_bit(s)
+    if val {
+        d.toggles = d.toggles | bit
+    } else {
+        d.toggles = d.toggles & (0xFFu8 ^ bit)
+    }
+    if s == .PasteReplace {
+        d.toggles = d.toggles | TOGGLE_PASTE_REPLACE_SET
+    }
+}
+
+/// Flips toggle `s` (respecting `CutPaste`'s default `true` for `PasteReplace`) and returns the new value.
+@budget(max_heap_allocs: 0)
+pub fn GadgetData.flip_toggle(mut d: GadgetData, kind: GadgetKind, s: ToggleSetting) -> bool {
+    let cur: bool = if s == .PasteReplace {
+        d.paste_replace(kind)
+    } else {
+        d.get_toggle(s)
+    }
+    let nxt: bool = !cur
+    d.set_toggle(s, nxt)
+    nxt
+}
+
+/// Clears `anchor_pos`, `anchor_side`, and `anchor_list`.
+pub fn GadgetData.clear_anchor(mut d: GadgetData) {
+    d.anchor_pos = NULL_POS
+    d.anchor_side = DIR_NONE
+    d.anchor_list.clear()
+}
+
+/// Pushes `u` onto `undo_list`, evicting and returning the oldest UUID if at `MAX_UNDO_LIST`.
+pub fn GadgetData.push_undo(mut d: GadgetData, u: Uuid128) -> Option<Uuid128> {
+    let evicted: Option<Uuid128> = .None
+    if d.undo_list.len() >= MAX_UNDO_LIST {
+        evicted = .Some(d.undo_list[0u64])
+        let next: Vec<Uuid128> = Vec.with_capacity<Uuid128>(MAX_UNDO_LIST)
+        let i: u64 = 1u64
+        while i < d.undo_list.len() {
+            next.push(d.undo_list[i])
+            i += 1u64
+        }
+        d.undo_list = move next
+    }
+    d.undo_list.push(u)
+    evicted
+}
+
+/// Peeks the most recent undo UUID, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn GadgetData.peek_undo(d: GadgetData) -> Option<Uuid128> {
+    if d.undo_list.is_empty() {
+        .None
+    } else {
+        .Some(d.undo_list[d.undo_list.len() - 1u64])
+    }
+}
+
+/// Pops the most recent undo UUID, or `.None`.
+pub fn GadgetData.pop_undo(mut d: GadgetData) -> Option<Uuid128> {
+    if d.undo_list.is_empty() { return .None }
+    let v: Uuid128 = d.undo_list.pop() ?? UUID_NIL
+    if uuid_is_nil(v) { .None } else { .Some(v) }
+}
+
+/// Returns `true` when `d` holds a non-air selected block state.
+@budget(max_heap_allocs: 0)
+pub fn GadgetData.has_block_state(d: GadgetData) -> bool {
+    !d.block_state.is_empty()
+        && d.block_state != "minecraft:air"
+        && d.block_state != "minecraft:cave_air"
+        && d.block_state != "minecraft:void_air"
+}
+
+/// Returns `true` when `d` equals the default empty `GadgetData` (ignoring `energy`).
+@budget(max_heap_allocs: 0)
+pub fn GadgetData.is_data_default(d: GadgetData) -> bool {
+    uuid_is_nil(d.uuid)
+        && uuid_is_nil(d.copy_uuid)
+        && !d.has_mode
+        && d.render_type == .Grow
+        && d.range == 1i32
+        && d.toggles == 0u8
+        && !d.has_bound
+        && bpos_is_null(d.anchor_pos)
+        && d.anchor_side == DIR_NONE
+        && d.anchor_list.is_empty()
+        && bpos_is_null(d.copy_start)
+        && bpos_is_null(d.copy_end)
+        && d.relative_paste == ZERO_POS
+        && d.left == 0i32
+        && d.right == 0i32
+        && d.up == 0i32
+        && d.down == 0i32
+        && d.depth == 0i32
+        && d.block_state.is_empty()
+        && d.template_name.is_empty()
+        && d.undo_list.is_empty()
+}
+
+/// Mixes `x` with SplitMix64 (wrapping).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn splitmix64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E37_79B9_7F4A_7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Generates a fresh non-nil v4-shaped `Uuid128` from `seed` and monotonic `seq`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn next_uuid_from(seed: u64, mut seq: u64) -> Uuid128 {
+    seq = seq + 1u64
+    let a: u64 = splitmix64(seed ^ (seq * 0xD1B5_4A32_D192_ED03u64))
+    let b: u64 = splitmix64(a ^ (seq + 0x9E37_79B9_7F4A_7C15u64))
+    let hi: u64 = (a & 0xFFFF_FFFF_FFFF_0FFFu64) | 0x0000_0000_0000_4000u64
+    let lo: u64 = (b & 0x3FFF_FFFF_FFFF_FFFFu64) | 0x8000_0000_0000_0000u64
+    Uuid128 { hi, lo }
+}
+
+/// Ensures `d.uuid` is non-nil, assigning a new UUID when unset.
+@budget(max_heap_allocs: 0)
+pub fn ensure_gadget_uuid(mut d: GadgetData, seed: u64, mut seq: u64) -> Uuid128 {
+    if uuid_is_nil(d.uuid) {
+        d.uuid = next_uuid_from(seed, mut seq)
+    }
+    d.uuid
+}
+
+/// Computes the `0..=13` item fill-bar width matching upstream `BaseGadget.getBarWidth` (overflow-safe).
+@budget(max_heap_allocs: 0)
+pub fn energy_bar_width(energy: i32, max_energy: i32) -> u8 {
+    if max_energy <= 0i32 || energy <= 0i32 { return 0u8 }
+    if energy >= max_energy { return 13u8 }
+    let w: i64 = (13i64 * energy.to_i64()) / max_energy.to_i64()
+    if w < 0i64 { 0u8 } else if w > 13i64 { 13u8 } else { w.to_u8() }
+}
+
+/// Computes the `0x00RRGGBB` HSV durability/energy bar color matching `Mth.hsvToRgb(ratio / 3, 1, 1)`.
+@budget(max_heap_allocs: 0)
+pub fn hsv_energy_rgb(energy: i32, max_energy: i32) -> u32 {
+    if max_energy <= 0i32 || energy <= 0i32 { return 0x00FF_0000u32 }
+    let ratio: f32 = if energy >= max_energy {
+        1.0f32
+    } else {
+        energy.to_f32() / max_energy.to_f32()
+    }
+    // Hue in [0, 1/3] -> sector in [0, 2]: red -> yellow -> green.
+    let h6: f32 = ratio * 2.0f32
+    if h6 <= 1.0f32 {
+        let g: u32 = clamp_i32((h6 * 255.0f32 + 0.5f32).to_i32(), 0i32, 255i32).to_u32()
+        (255u32 << 16u32) | (g << 8u32)
+    } else {
+        let r: u32 = clamp_i32(((2.0f32 - h6) * 255.0f32 + 0.5f32).to_i32(), 0i32, 255i32).to_u32()
+        (r << 16u32) | (255u32 << 8u32)
+    }
+}
+
+/// Formats an energy integer like upstream `MagicHelpers.tidyValue` (e.g. `500.0k`, `1.0M`, `0`).
+pub fn tidy_value(v: i32) -> str {
+    let n: i64 = if v < 0i32 { 0i64 } else { v.to_i64() }
+    if n < 1000i64 {
+        return "${n}"
+    }
+    if n < 1_000_000i64 {
+        let tenths: i64 = (n + 50i64) / 100i64
+        return "${tenths / 10i64}.${tenths % 10i64}k"
+    }
+    if n < 1_000_000_000i64 {
+        let tenths: i64 = (n + 50_000i64) / 100_000i64
+        return "${tenths / 10i64}.${tenths % 10i64}M"
+    }
+    let tenths: i64 = (n + 50_000_000i64) / 100_000_000i64
+    "${tenths / 10i64}.${tenths % 10i64}G"
+}
+
+/// Formats a non-negative integer with ASCII thousands commas (e.g. `500,000`).
+pub fn format_commas(v: i32) -> str {
+    let neg: bool = v < 0i32
+    let n: u64 = if neg { (0i64 - v.to_i64()).to_u64() } else { v.to_u64() }
+    let digits: str = "${n}"
+    let len: u64 = digits.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + len / 3u64 + 1u64)
+    if neg { out.push_byte('-') }
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && ((len - i) % 3u64) == 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte(digits.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? digits
+}
+
+priv fn push_i32_le(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.to_u32())
+}
+
+priv fn push_bpos(mut b: std.bytes.Bytes, p: BlockPos) {
+    push_i32_le(mut b, p.x)
+    push_i32_le(mut b, p.y)
+    push_i32_le(mut b, p.z)
+}
+
+priv fn read_bpos(raw: [u8], off: u64) -> BlockPos {
+    BlockPos {
+        x: wire.get_i32_le(raw, off),
+        y: wire.get_i32_le(raw, off + 4u64),
+        z: wire.get_i32_le(raw, off + 8u64),
+    }
+}
+
+/// Encodes `d` (excluding `energy`, which lives in `marrow:energy`) into canonical `BG2G` v1 bytes.
+pub fn encode_gadget_data(d: GadgetData) -> Vec<u8> {
+    let bs_len: u64 = if d.block_state.len() > MAX_STATE_NAME_BYTES {
+        d.block_state.floor_char_boundary(MAX_STATE_NAME_BYTES)
+    } else {
+        d.block_state.len()
+    }
+    let tn_len: u64 = if d.template_name.len() > MAX_TEMPLATE_NAME_BYTES {
+        d.template_name.floor_char_boundary(MAX_TEMPLATE_NAME_BYTES)
+    } else {
+        d.template_name.len()
+    }
+    let al_cnt: u64 = if d.anchor_list.len() > MAX_ANCHOR_LIST { MAX_ANCHOR_LIST } else { d.anchor_list.len() }
+    let ul_cnt: u64 = if d.undo_list.len() > MAX_UNDO_LIST { MAX_UNDO_LIST } else { d.undo_list.len() }
+
+    let cap: u64 = 128u64 + bs_len + tn_len + al_cnt * 12u64 + ul_cnt * 16u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    b.push_u32_le(GD_MAGIC)
+    b.push_byte(GD_VERSION)
+    let flags: u8 = (if d.has_mode { 1u8 } else { 0u8 })
+        | (if d.has_bound { 2u8 } else { 0u8 })
+    b.push_byte(flags)
+    b.push_byte(mode_to_u8(d.mode))
+    b.push_byte(render_type_to_u8(d.render_type))
+    b.push_byte(clamp_i32(d.range, MIN_GADGET_RANGE, MAX_GADGET_RANGE).to_u8())
+    b.push_byte(d.toggles)
+    b.push_byte(if d.bind_dir < 6u8 { d.bind_dir } else { DIR_NONE })
+    b.push_byte(if d.anchor_side < 6u8 { d.anchor_side } else { DIR_NONE })
+    b.push_u64_le(d.uuid.hi)
+    b.push_u64_le(d.uuid.lo)
+    b.push_u64_le(d.copy_uuid.hi)
+    b.push_u64_le(d.copy_uuid.lo)
+    push_i32_le(mut b, d.bound_pos.dim)
+    push_bpos(mut b, dpos_block(d.bound_pos))
+    push_bpos(mut b, d.anchor_pos)
+    push_bpos(mut b, d.copy_start)
+    push_bpos(mut b, d.copy_end)
+    push_bpos(mut b, d.relative_paste)
+    b.push_byte(clamp_i32(d.left, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+    b.push_byte(clamp_i32(d.right, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+    b.push_byte(clamp_i32(d.up, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+    b.push_byte(clamp_i32(d.down, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+    b.push_byte(clamp_i32(d.depth, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+    b.push_u16_le(bs_len.to_u16())
+    b.push_str(d.block_state[0u64..bs_len])
+    b.push_u16_le(tn_len.to_u16())
+    b.push_str(d.template_name[0u64..tn_len])
+    b.push_u16_le(ul_cnt.to_u16())
+    let ui: u64 = 0u64
+    while ui < ul_cnt {
+        b.push_u64_le(d.undo_list[ui].hi)
+        b.push_u64_le(d.undo_list[ui].lo)
+        ui += 1u64
+    }
+    b.push_u16_le(al_cnt.to_u16())
+    let ai: u64 = 0u64
+    while ai < al_cnt {
+        push_bpos(mut b, d.anchor_list[ai])
+        ai += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `BG2G` v1 bytes into `GadgetData` (failing closed on malformed/truncated/trailing bytes).
+pub fn decode_gadget_data(raw: [u8]) -> Option<GadgetData> {
+    // Fixed prefix: 4+1+1+1+1+1+1+1+1 (12) + 32 (uuids) + 16 (bound) + 48 (4 bpos) + 5 (destr) = 113
+    if raw.len() < 113u64 + 8u64 { return .None }
+    if wire.get_u32_le(raw, 0u64) != GD_MAGIC { return .None }
+    if raw[4u64] != GD_VERSION { return .None }
+    let flags: u8 = raw[5u64]
+    if (flags & 0xFCu8) != 0u8 { return .None }
+    let .Some(mode) = mode_from_u8(raw[6u64]) else { return .None }
+    let .Some(rt) = render_type_from_u8(raw[7u64]) else { return .None }
+    let range: i32 = raw[8u64].to_i32()
+    if range < MIN_GADGET_RANGE || range > MAX_GADGET_RANGE { return .None }
+    let toggles: u8 = raw[9u64]
+    let bind_dir: u8 = raw[10u64]
+    if bind_dir >= 6u8 && bind_dir != DIR_NONE { return .None }
+    let anchor_side: u8 = raw[11u64]
+    if anchor_side >= 6u8 && anchor_side != DIR_NONE { return .None }
+
+    let uuid: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 12u64), lo: wire.get_u64_le(raw, 20u64) }
+    let copy_uuid: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 28u64), lo: wire.get_u64_le(raw, 36u64) }
+    let bdim: i32 = wire.get_i32_le(raw, 44u64)
+    let bp: BlockPos = read_bpos(raw, 48u64)
+    let anchor_pos: BlockPos = read_bpos(raw, 60u64)
+    let copy_start: BlockPos = read_bpos(raw, 72u64)
+    let copy_end: BlockPos = read_bpos(raw, 84u64)
+    let rel_paste: BlockPos = read_bpos(raw, 96u64)
+    let left: i32 = raw[108u64].to_i32()
+    let right: i32 = raw[109u64].to_i32()
+    let up: i32 = raw[110u64].to_i32()
+    let down: i32 = raw[111u64].to_i32()
+    let depth: i32 = raw[112u64].to_i32()
+    if left > MAX_DESTRUCTION_SLIDER || right > MAX_DESTRUCTION_SLIDER
+        || up > MAX_DESTRUCTION_SLIDER || down > MAX_DESTRUCTION_SLIDER
+        || depth > MAX_DESTRUCTION_SLIDER {
+        return .None
+    }
+
+    let off: u64 = 113u64
+    if off + 2u64 > raw.len() { return .None }
+    let bs_len: u64 = wire.get_u16_le(raw, off).to_u64()
+    off += 2u64
+    if bs_len > MAX_STATE_NAME_BYTES || off + bs_len > raw.len() { return .None }
+    let bs: str = match try { std.text.from_utf8_slice(raw[off..(off + bs_len)])? } {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    off += bs_len
+
+    if off + 2u64 > raw.len() { return .None }
+    let tn_len: u64 = wire.get_u16_le(raw, off).to_u64()
+    off += 2u64
+    if tn_len > MAX_TEMPLATE_NAME_BYTES || off + tn_len > raw.len() { return .None }
+    let tn: str = match try { std.text.from_utf8_slice(raw[off..(off + tn_len)])? } {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    off += tn_len
+
+    if off + 2u64 > raw.len() { return .None }
+    let ul_cnt: u64 = wire.get_u16_le(raw, off).to_u64()
+    off += 2u64
+    if ul_cnt > MAX_UNDO_LIST || off + ul_cnt * 16u64 > raw.len() { return .None }
+    let ul: Vec<Uuid128> = Vec.with_capacity<Uuid128>(ul_cnt)
+    let ui: u64 = 0u64
+    while ui < ul_cnt {
+        ul.push(Uuid128 {
+            hi: wire.get_u64_le(raw, off),
+            lo: wire.get_u64_le(raw, off + 8u64),
+        })
+        off += 16u64
+        ui += 1u64
+    }
+
+    if off + 2u64 > raw.len() { return .None }
+    let al_cnt: u64 = wire.get_u16_le(raw, off).to_u64()
+    off += 2u64
+    if al_cnt > MAX_ANCHOR_LIST || off + al_cnt * 12u64 != raw.len() { return .None }
+    let al: Vec<BlockPos> = Vec.with_capacity<BlockPos>(al_cnt)
+    let ai: u64 = 0u64
+    while ai < al_cnt {
+        al.push(read_bpos(raw, off))
+        off += 12u64
+        ai += 1u64
+    }
+
+    .Some(GadgetData {
+        uuid,
+        copy_uuid,
+        mode,
+        has_mode: (flags & 1u8) != 0u8,
+        render_type: rt,
+        range,
+        toggles,
+        has_bound: (flags & 2u8) != 0u8,
+        bound_pos: dpos(bdim, bp.x, bp.y, bp.z),
+        bind_dir,
+        anchor_pos,
+        anchor_side,
+        anchor_list: move al,
+        copy_start,
+        copy_end,
+        relative_paste: bpos(
+            clamp_i32(rel_paste.x, -MAX_RELATIVE_PASTE, MAX_RELATIVE_PASTE),
+            clamp_i32(rel_paste.y, -MAX_RELATIVE_PASTE, MAX_RELATIVE_PASTE),
+            clamp_i32(rel_paste.z, -MAX_RELATIVE_PASTE, MAX_RELATIVE_PASTE),
+        ),
+        left,
+        right,
+        up,
+        down,
+        depth,
+        block_state: move bs,
+        template_name: move tn,
+        undo_list: move ul,
+        energy: 0i32,
+    })
+}
+
+/// Reads `GadgetData` (plus `marrow:energy`) from a canonical host-wrapped or unwrapped `MCP1` patch.
+pub fn read_gadget_data_from_mcp1(raw: [u8]) -> GadgetData {
+    if raw.len() == 0u64 || component.is_empty_canonical_patch(raw) {
+        return GadgetData.default()
+    }
+    let .Some(unwrapped) = component.unwrap_host_custom_data_mcp1(raw) else {
+        return GadgetData.default()
+    }
+    let .Some(patch) = component.decode_patch(unwrapped.view_of()) else {
+        return GadgetData.default()
+    }
+    let d: GadgetData = match patch.get_payload(COMP_KEY_GADGET_DATA) {
+        .Some(payload) => decode_gadget_data(payload) ?? GadgetData.default(),
+        .None => GadgetData.default(),
+    }
+    if patch.get_payload(component.KEY_ENERGY) is .Some(ep) {
+        if component.decode_energy_i64(ep) is .Some(ev) {
+            if ev <= 0i64 {
+                d.energy = 0i32
+            } else if ev > CFG_POWER_MAX.to_i64() {
+                d.energy = CFG_POWER_MAX
+            } else {
+                d.energy = ev.to_i32()
+            }
+        }
+    }
+    d
+}
+
+/// Writes `d` (plus `marrow:energy` and `marrow:bar` when `is_gadget` is `true`) onto `base_raw`,
+/// preserving all sibling `MCP1` components (enchantments, custom name, etc.).
+pub fn write_gadget_data_to_mcp1(
+    base_raw: [u8],
+    d: GadgetData,
+    is_gadget: bool,
+    max_energy: i32,
+) -> Option<Vec<u8>> {
+    let patch: component.ComponentPatch = if base_raw.len() == 0u64 || component.is_empty_canonical_patch(base_raw) {
+        component.ComponentPatch.new()
+    } else {
+        let .Some(unwrapped) = component.unwrap_host_custom_data_mcp1(base_raw) else { return .None }
+        let .Some(p) = component.decode_patch(unwrapped.view_of()) else { return .None }
+        p
+    }
+    if d.is_data_default() {
+        let _ = patch.clear_key(COMP_KEY_GADGET_DATA)
+    } else {
+        let enc: Vec<u8> = encode_gadget_data(d)
+        patch.set_key(COMP_KEY_GADGET_DATA, enc.view_of())
+    }
+    if is_gadget {
+        let cap: i32 = if max_energy < 0i32 { 0i32 } else { max_energy }
+        let e: i32 = clamp_i32(d.energy, 0i32, cap)
+        let ep: Vec<u8> = component.encode_energy_i64(e.to_i64())
+        patch.set_key(component.KEY_ENERGY, ep.view_of())
+        if cap > 0i32 && e < cap {
+            let bar: [u8; 5] = component.encode_bar_payload(energy_bar_width(e, cap), hsv_energy_rgb(e, cap))
+            patch.set_key(component.KEY_BAR, bar)
+        } else {
+            let _ = patch.clear_key(component.KEY_BAR)
+        }
+    }
+    if patch.is_empty() {
+        return .Some(component.empty_patch_bytes())
+    }
+    let .Some(encoded) = component.encode_patch_checked(patch) else { return .None }
+    component.wrap_host_custom_data_mcp1(encoded.view_of())
+}
+
+/// Reads the full canonical `MCP1` patch bytes for `meta_id` from the live host.
+pub fn read_host_mcp1(meta_id: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if meta_id == component.META_ID_EMPTY {
+        return .Some(component.empty_patch_bytes())
+    }
+    if meta_id == marrow.META_ID_INVALID {
+        return .None
+    }
+    let stack_buf: [u8; 1024] = [0u8; 1024]
+    let n: i64 = marrow.WorldRead.component_read(meta_id, 0u64, mut stack_buf)
+    if n <= 0i64 || n.to_u64() > component.MAX_PATCH_BYTES {
+        return .None
+    }
+    let need: u64 = n.to_u64()
+    if need <= 1024u64 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(need)
+        let i: u64 = 0u64
+        while i < need {
+            out.push(stack_buf[i])
+            i += 1u64
+        }
+        return .Some(move out)
+    }
+    let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let n2: i64 = marrow.WorldRead.component_read(meta_id, 0u64, mut big.view_of_mut())
+    if n2 != n {
+        return .None
+    }
+    .Some(move big)
+}
+
+/// Extracts the low 32-bit `meta_id` from a `marrow.StackHandle`.
+@budget(max_heap_allocs: 0)
+pub fn stack_meta_id(s: marrow.StackHandle) -> u32 {
+    (s.aux_val & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Reads `GadgetData` for a live `meta_id` (works on both client and server hooks).
+pub fn read_gadget_live(meta_id: u32) -> GadgetData needs { marrow.WorldRead } {
+    if meta_id == component.META_ID_EMPTY || meta_id == marrow.META_ID_INVALID {
+        return GadgetData.default()
+    }
+    match read_host_mcp1(meta_id) {
+        .Some(raw) => read_gadget_data_from_mcp1(raw.view_of()),
+        .None => GadgetData.default(),
+    }
+}
+
+/// Merges `d` onto `base_meta_id` and synchronously interns the new `meta_id` on the server.
+pub fn intern_gadget_live(
+    base_meta_id: u32,
+    d: GadgetData,
+    is_gadget: bool,
+    max_energy: i32,
+) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(base_bytes) = read_host_mcp1(base_meta_id) else { return .None }
+    let .Some(next_bytes) = write_gadget_data_to_mcp1(base_bytes.view_of(), d, is_gadget, max_energy) else {
+        return .None
+    }
+    if component.is_empty_canonical_patch(next_bytes.view_of()) {
+        return .Some(component.META_ID_EMPTY)
+    }
+    let mid: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, next_bytes.view_of())
+    if mid == marrow.META_ID_INVALID {
+        return .None
+    }
+    .Some(mid)
+}
+
+/// Writes an updated `GadgetData` onto `player_id`'s inventory `slot`, returning the new `StackHandle`.
+pub fn save_gadget_to_slot(
+    player_id: u32,
+    slot: u16,
+    stack: marrow.StackHandle,
+    d: GadgetData,
+    is_gadget: bool,
+    max_energy: i32,
+) -> Option<marrow.StackHandle> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(new_meta) = intern_gadget_live(stack_meta_id(stack), d, is_gadget, max_energy) else {
+        return .None
+    }
+    let next: marrow.StackHandle = marrow.StackHandle {
+        key: stack.key,
+        amount: stack.amount,
+        aux_val: new_meta.to_u64(),
+    }
+    if !marrow.WorldWrite.set_player_slot(player_id, slot, next) {
+        return .None
+    }
+    .Some(next)
+}
+
+/// Finds the player's active held gadget (main hand first, then offhand, matching `BaseGadget.getGadget`).
+pub fn find_held_gadget(player_id: u32) -> Option<(u16, GadgetKind, marrow.StackHandle)> needs { marrow.WorldRead } {
+    let sel: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+    if sel <= marrow.PLAYER_MAX_HOTBAR_SLOT {
+        let ms: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, sel.to_u16())
+        if !marrow.stack_handle_is_empty(ms) {
+            if gadget_kind_of(ms.key.bits) is .Some(k) {
+                return .Some((sel.to_u16(), k, ms))
+            }
+        }
+    }
+    let os: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, SLOT_OFFHAND)
+    if !marrow.stack_handle_is_empty(os) {
+        if gadget_kind_of(os.key.bits) is .Some(k) {
+            return .Some((SLOT_OFFHAND, k, os))
+        }
+    }
+    .None
+}

@@ -1,0 +1,801 @@
+namespace buildinggadgets2
+
+// Versioned, strictly validated C2S and S2C packet codecs covering all 16
+// upstream BG2 payloads plus Template Manager slot interaction, RenderBlock
+// animation sync, screen-open triggers, config sync, and chunked copy-data
+// transfers.
+
+/// Canonical `marrow.Net` channel hash for C2S and S2C packets.
+pub fn net_channel_c2s() -> u64 {
+    id_hash_str("buildinggadgets2:c2s")
+}
+
+/// Canonical `marrow.Net` channel hash for S2C packets.
+pub fn net_channel_s2c() -> u64 {
+    id_hash_str("buildinggadgets2:s2c")
+}
+
+/// Maximum single `Net.send_*` packet buffer size (`32 KiB`).
+pub const NET_BUF_BYTES: u64 = 32_768u64
+
+/// Maximum chunk payload size inside a chunked `CopyData` transfer (`12 KiB`).
+pub const COPY_CHUNK_BYTES: u64 = 12_288u64
+
+/// Maximum chunks in one `CopyData` transfer (`512 KiB / 12 KiB = 43`, cap `48`).
+pub const COPY_MAX_CHUNKS: u16 = 48u16
+
+/// Maximum C2S packets accepted per player per 20-tick window.
+pub const RATE_MAX_PER_SEC: u32 = 120u32
+
+/// Protocol version byte.
+priv const PROTO_VER: u8 = 1u8
+
+// C2S opcodes
+priv const C2S_ANCHOR: u8 = 1u8
+priv const C2S_UNDO: u8 = 2u8
+priv const C2S_CUT: u8 = 3u8
+priv const C2S_ROTATE: u8 = 4u8
+priv const C2S_MODE_SWITCH: u8 = 5u8
+priv const C2S_RANGE_CHANGE: u8 = 6u8
+priv const C2S_RENDER_CHANGE: u8 = 7u8
+priv const C2S_TOGGLE_SETTING: u8 = 8u8
+priv const C2S_COPY_COORDS: u8 = 9u8
+priv const C2S_RELATIVE_PASTE: u8 = 10u8
+priv const C2S_DESTRUCTION_RANGES: u8 = 11u8
+priv const C2S_REQUEST_COPY_DATA: u8 = 12u8
+priv const C2S_UPDATE_TM: u8 = 13u8
+priv const C2S_TM_SLOT_CLICK: u8 = 14u8
+priv const C2S_TM_CLOSE: u8 = 15u8
+priv const C2S_SEND_PASTE_CHUNK: u8 = 16u8
+priv const C2S_SET_CONFIG: u8 = 17u8
+
+// S2C opcodes
+priv const S2C_COPY_DATA_CHUNK: u8 = 1u8
+priv const S2C_OPEN_SCREEN: u8 = 2u8
+priv const S2C_TM_STATE: u8 = 3u8
+priv const S2C_RENDER_BLOCK_BATCH: u8 = 4u8
+priv const S2C_CONFIG_SYNC: u8 = 5u8
+
+/// Template Manager slot-click action kind: left click (pickup/place/swap).
+pub const TM_CLICK_LEFT: u8 = 0u8
+/// Template Manager slot-click action kind: right click (half/one).
+pub const TM_CLICK_RIGHT: u8 = 1u8
+/// Template Manager slot-click action kind: shift-left quick-move.
+pub const TM_CLICK_QUICK: u8 = 2u8
+
+/// Per-player sliding-window C2S rate limiter.
+@derive(Copy)
+pub struct RateBucket {
+    /// Start tick of the current 20-tick window.
+    pub window_tick: u64
+    /// Packets accepted in the current window.
+    pub count: u32
+}
+
+/// Checks and increments `b` for `tick`; returns `false` when throttled.
+@budget(max_heap_allocs: 0)
+pub fn rate_allow(mut b: RateBucket, tick: u64) -> bool {
+    if tick >= b.window_tick + 20u64 || tick < b.window_tick {
+        b.window_tick = tick
+        b.count = 1u32
+        return true
+    }
+    if b.count >= RATE_MAX_PER_SEC { return false }
+    b.count += 1u32
+    true
+}
+
+/// Decoded client-to-server packet.
+pub enum C2sPacket {
+    /// Toggle anchor on held gadget.
+    Anchor
+    /// Undo last operation on held gadget.
+    Undo
+    /// Execute Cut on held Cut Paste Gadget.
+    Cut
+    /// Rotate stored Copy/Cut data 90 degrees CW on held gadget.
+    Rotate
+    /// Switch or rotate mode on held gadget.
+    ModeSwitch {
+        /// Target mode.
+        mode: ModeId
+        /// When `true`, advance to the next mode instead of selecting `mode`.
+        rotate: bool
+    }
+    /// Set held gadget range (`1..=15`).
+    RangeChange {
+        /// New range (`1..=15`).
+        range: i32
+    }
+    /// Set held gadget `RenderType` (`0..=5`).
+    RenderChange {
+        /// New animation style.
+        render_type: RenderType
+    }
+    /// Toggle a boolean setting on held gadget.
+    ToggleSetting {
+        /// Setting to flip.
+        setting: ToggleSetting
+    }
+    /// Update Copy/Cut start and end corners.
+    CopyCoords {
+        /// New start corner (or `NULL_POS` to clear).
+        start: BlockPos
+        /// New end corner (or `NULL_POS` to clear).
+        end: BlockPos
+    }
+    /// Update relative paste offset (`-500..=500` per axis).
+    RelativePaste {
+        /// New relative offset.
+        offset: BlockPos
+    }
+    /// Update Destruction Gadget sliders (`0..=16` each).
+    DestructionRanges {
+        /// Left extension.
+        left: i32
+        /// Right extension.
+        right: i32
+        /// Up extension.
+        up: i32
+        /// Down extension.
+        down: i32
+        /// Depth.
+        depth: i32
+    }
+    /// Request stored copy data for `(gadget_uuid, copy_uuid)`.
+    RequestCopyData {
+        /// Gadget or template UUID.
+        gadget_uuid: Uuid128
+        /// Expected copy revision UUID.
+        copy_uuid: Uuid128
+    }
+    /// Template Manager `Save` (`mode == 0`) or `Load` (`mode == 1`).
+    UpdateTemplateManager {
+        /// Target Template Manager position.
+        pos: DimPos
+        /// `0 = Save`, `1 = Load`.
+        mode: u8
+        /// Template/redprint name.
+        name: str
+    }
+    /// Click a slot in the open Template Manager (`0..1` = TM slots, `2..37` = player inv `0..35`).
+    TmSlotClick {
+        /// Target Template Manager position.
+        pos: DimPos
+        /// Combined slot index (`0..=37`).
+        slot: u8
+        /// `TM_CLICK_*` kind.
+        action: u8
+    }
+    /// Close the open Template Manager (returns any carried stack to player inventory/ground).
+    TmClose {
+        /// Target Template Manager position.
+        pos: DimPos
+    }
+    /// One chunk of a pasted `BG2P` template uploaded to the open Template Manager.
+    SendPasteChunk {
+        /// Target Template Manager position.
+        pos: DimPos
+        /// Client transfer/copy UUID.
+        copy_uuid: Uuid128
+        /// Zero-based chunk index.
+        chunk_idx: u16
+        /// Total chunk count (`1..=COPY_MAX_CHUNKS`).
+        chunk_total: u16
+        /// Optional template name (carried on chunk 0).
+        name: str
+        /// Raw chunk bytes.
+        data: Vec<u8>
+    }
+    /// Admin/singleplayer request to update `Bg2Config`.
+    SetConfig {
+        /// Requested configuration.
+        cfg: Bg2Config
+    }
+}
+
+/// Compact client-facing snapshot of one `RenderBlock` animation delta.
+@derive(Copy)
+pub struct RenderBlockDelta {
+    /// Block position.
+    pub pos: DimPos
+    /// `true` to remove this `RenderBlock` from the client map.
+    pub removed: bool
+    /// Current `draw_size`.
+    pub draw_size: u8
+    /// Animation style.
+    pub render_type: RenderType
+    /// `true` while shrinking.
+    pub shrinking: bool
+    /// Live `state_id` of `render_state` (`0` if removed/air).
+    pub state_id: u32
+}
+
+/// Compact snapshot of a Template Manager's 2 slots + player's carried stack.
+pub struct TmSlotSnapshot {
+    /// Template Manager position.
+    pub pos: DimPos
+    /// `true` when the client should open the Template Manager screen.
+    pub open_now: bool
+    /// Slot 0 item hash.
+    pub s0_hash: u64
+    /// Slot 0 count.
+    pub s0_count: u32
+    /// Slot 0 `meta_id`.
+    pub s0_meta: u32
+    /// Slot 0 `GadgetData` summary UUID.
+    pub s0_uuid: Uuid128
+    /// Slot 0 `copy_uuid`.
+    pub s0_copy_uuid: Uuid128
+    /// Slot 1 item hash.
+    pub s1_hash: u64
+    /// Slot 1 count.
+    pub s1_count: u32
+    /// Slot 1 `meta_id`.
+    pub s1_meta: u32
+    /// Slot 1 UUID.
+    pub s1_uuid: Uuid128
+    /// Slot 1 `copy_uuid`.
+    pub s1_copy_uuid: Uuid128
+    /// Slot 1 (or slot 0) template name.
+    pub template_name: str
+    /// Carried cursor item hash.
+    pub cur_hash: u64
+    /// Carried cursor count.
+    pub cur_count: u32
+    /// Carried cursor `meta_id`.
+    pub cur_meta: u32
+}
+
+/// Decoded server-to-client packet.
+pub enum S2cPacket {
+    /// One chunk of a `BG2P` copy/cut structure.
+    CopyDataChunk {
+        /// Gadget/template UUID.
+        gadget_uuid: Uuid128
+        /// Copy revision UUID.
+        copy_uuid: Uuid128
+        /// Zero-based chunk index.
+        chunk_idx: u16
+        /// Total chunk count.
+        chunk_total: u16
+        /// Raw chunk bytes.
+        data: Vec<u8>
+    }
+    /// Ask the client to open a local screen (e.g. `SCREEN_ID_DESTRUCTION`, `SCREEN_ID_MATERIALS`).
+    OpenScreen {
+        /// Screen ID.
+        screen_id: u16
+        /// Source player inventory slot (`0..=40`).
+        slot: u16
+    }
+    /// Sync Template Manager slots and carried cursor stack.
+    TmState {
+        /// Snapshot payload.
+        snap: TmSlotSnapshot
+    }
+    /// Batch of `RenderBlock` animation upsert/remove deltas.
+    RenderBlockBatch {
+        /// Deltas (`<= 256`).
+        deltas: Vec<RenderBlockDelta>
+    }
+    /// Authoritative `Bg2Config` sync.
+    ConfigSync {
+        /// Server configuration.
+        cfg: Bg2Config
+    }
+}
+
+/// Reassembly buffer for an in-flight chunked `BG2P` transfer.
+pub struct ChunkAssembler {
+    /// Active key UUID.
+    pub key_uuid: Uuid128
+    /// Active revision UUID.
+    pub rev_uuid: Uuid128
+    /// Expected total chunks.
+    pub total: u16
+    /// Next expected chunk index (strictly in-order over reliable `marrow.Net`).
+    pub next_idx: u16
+    /// Optional name from chunk 0.
+    pub name: str
+    /// Accumulated bytes.
+    pub buf: Vec<u8>
+}
+
+/// Creates an empty `ChunkAssembler`.
+pub fn ChunkAssembler.new() -> ChunkAssembler {
+    ChunkAssembler {
+        key_uuid: UUID_NIL,
+        rev_uuid: UUID_NIL,
+        total: 0u16,
+        next_idx: 0u16,
+        name: "",
+        buf: Vec.new<u8>(),
+    }
+}
+
+/// Feeds one chunk into `a`; returns `.Some((name, full_bytes))` once the final chunk arrives.
+pub fn ChunkAssembler.feed(
+    mut a: ChunkAssembler,
+    key_uuid: Uuid128,
+    rev_uuid: Uuid128,
+    idx: u16,
+    total: u16,
+    name: str,
+    data: [u8],
+) -> Option<(str, Vec<u8>)> {
+    if total == 0u16 || total > COPY_MAX_CHUNKS || idx >= total || data.len() > COPY_CHUNK_BYTES {
+        return .None
+    }
+    if idx == 0u16 {
+        a.key_uuid = key_uuid
+        a.rev_uuid = rev_uuid
+        a.total = total
+        a.next_idx = 0u16
+        a.name = name.clone()
+        a.buf.clear()
+    } else if a.key_uuid != key_uuid || a.rev_uuid != rev_uuid || a.total != total || a.next_idx != idx {
+        return .None
+    }
+    if a.buf.len() + data.len() > MAX_PACKED_WIRE_BYTES {
+        a.buf.clear()
+        a.total = 0u16
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < data.len() { a.buf.push(data[i]); i += 1u64 }
+    a.next_idx += 1u16
+    if a.next_idx == a.total {
+        let done: Vec<u8> = std.mem.replace<Vec<u8>>(mut a.buf, Vec.new<u8>())
+        let nm: str = a.name.clone()
+        a.total = 0u16
+        a.next_idx = 0u16
+        return .Some((move nm, move done))
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_world_coord(p: BlockPos) -> bool {
+    if bpos_is_null(p) { return true }
+    p.x >= -30_000_000i32 && p.x <= 30_000_000i32
+        && p.y >= -2048i32 && p.y <= 2048i32
+        && p.z >= -30_000_000i32 && p.z <= 30_000_000i32
+}
+
+priv fn np_push_dpos(mut b: std.bytes.Bytes, p: DimPos) {
+    b.push_u32_le(p.dim.to_u32())
+    b.push_u32_le(p.x.to_u32())
+    b.push_u32_le(p.y.to_u32())
+    b.push_u32_le(p.z.to_u32())
+}
+
+priv fn np_read_dpos(raw: [u8], off: u64) -> DimPos {
+    dpos(
+        wire.get_i32_le(raw, off),
+        wire.get_i32_le(raw, off + 4u64),
+        wire.get_i32_le(raw, off + 8u64),
+        wire.get_i32_le(raw, off + 12u64),
+    )
+}
+
+priv fn np_push_cfg(mut b: std.bytes.Bytes, c: Bg2Config) {
+    b.push_u32_le(c.raytrace_range.to_u32())
+    b.push_u32_le(c.building_max_power.to_u32())
+    b.push_u32_le(c.building_cost.to_u32())
+    b.push_u32_le(c.exchanging_max_power.to_u32())
+    b.push_u32_le(c.exchanging_cost.to_u32())
+    b.push_u32_le(c.cutpaste_max_power.to_u32())
+    b.push_u32_le(c.cutpaste_cost.to_u32())
+    b.push_u32_le(c.copypaste_max_power.to_u32())
+    b.push_u32_le(c.copypaste_cost.to_u32())
+    b.push_u32_le(c.destruction_max_power.to_u32())
+    b.push_u32_le(c.destruction_cost.to_u32())
+}
+
+priv fn np_read_cfg(raw: [u8], off: u64) -> Bg2Config {
+    let c: Bg2Config = Bg2Config {
+        raytrace_range: wire.get_i32_le(raw, off),
+        building_max_power: wire.get_i32_le(raw, off + 4u64),
+        building_cost: wire.get_i32_le(raw, off + 8u64),
+        exchanging_max_power: wire.get_i32_le(raw, off + 12u64),
+        exchanging_cost: wire.get_i32_le(raw, off + 16u64),
+        cutpaste_max_power: wire.get_i32_le(raw, off + 20u64),
+        cutpaste_cost: wire.get_i32_le(raw, off + 24u64),
+        copypaste_max_power: wire.get_i32_le(raw, off + 28u64),
+        copypaste_cost: wire.get_i32_le(raw, off + 32u64),
+        destruction_max_power: wire.get_i32_le(raw, off + 36u64),
+        destruction_cost: wire.get_i32_le(raw, off + 40u64),
+    }
+    c.clamped()
+}
+
+/// Encodes a `C2sPacket` into wire bytes.
+pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(PROTO_VER)
+    match pkt {
+        .Anchor => b.push_byte(C2S_ANCHOR),
+        .Undo => b.push_byte(C2S_UNDO),
+        .Cut => b.push_byte(C2S_CUT),
+        .Rotate => b.push_byte(C2S_ROTATE),
+        .ModeSwitch { mode, rotate } => {
+            b.push_byte(C2S_MODE_SWITCH)
+            b.push_byte(mode_to_u8(mode))
+            b.push_byte(if rotate { 1u8 } else { 0u8 })
+        },
+        .RangeChange { range } => {
+            b.push_byte(C2S_RANGE_CHANGE)
+            b.push_byte(clamp_i32(range, MIN_GADGET_RANGE, MAX_GADGET_RANGE).to_u8())
+        },
+        .RenderChange { render_type } => {
+            b.push_byte(C2S_RENDER_CHANGE)
+            b.push_byte(render_type_to_u8(render_type))
+        },
+        .ToggleSetting { setting } => {
+            b.push_byte(C2S_TOGGLE_SETTING)
+            b.push_byte(toggle_to_u8(setting))
+        },
+        .CopyCoords { start, end } => {
+            b.push_byte(C2S_COPY_COORDS)
+            b.push_u32_le(start.x.to_u32()); b.push_u32_le(start.y.to_u32()); b.push_u32_le(start.z.to_u32())
+            b.push_u32_le(end.x.to_u32()); b.push_u32_le(end.y.to_u32()); b.push_u32_le(end.z.to_u32())
+        },
+        .RelativePaste { offset } => {
+            b.push_byte(C2S_RELATIVE_PASTE)
+            b.push_u32_le(offset.x.to_u32()); b.push_u32_le(offset.y.to_u32()); b.push_u32_le(offset.z.to_u32())
+        },
+        .DestructionRanges { left, right, up, down, depth } => {
+            b.push_byte(C2S_DESTRUCTION_RANGES)
+            b.push_byte(clamp_i32(left, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+            b.push_byte(clamp_i32(right, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+            b.push_byte(clamp_i32(up, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+            b.push_byte(clamp_i32(down, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+            b.push_byte(clamp_i32(depth, 0i32, MAX_DESTRUCTION_SLIDER).to_u8())
+        },
+        .RequestCopyData { gadget_uuid, copy_uuid } => {
+            b.push_byte(C2S_REQUEST_COPY_DATA)
+            b.push_u64_le(gadget_uuid.hi); b.push_u64_le(gadget_uuid.lo)
+            b.push_u64_le(copy_uuid.hi); b.push_u64_le(copy_uuid.lo)
+        },
+        .UpdateTemplateManager { pos, mode, name } => {
+            b.push_byte(C2S_UPDATE_TM)
+            np_push_dpos(mut b, pos)
+            b.push_byte(mode)
+            let sn: str = sanitize_template_name(name)
+            b.push_u16_le(sn.len().to_u16())
+            b.push_str(sn)
+        },
+        .TmSlotClick { pos, slot, action } => {
+            b.push_byte(C2S_TM_SLOT_CLICK)
+            np_push_dpos(mut b, pos)
+            b.push_byte(slot)
+            b.push_byte(action)
+        },
+        .TmClose { pos } => {
+            b.push_byte(C2S_TM_CLOSE)
+            np_push_dpos(mut b, pos)
+        },
+        .SendPasteChunk { pos, copy_uuid, chunk_idx, chunk_total, name, data } => {
+            b.push_byte(C2S_SEND_PASTE_CHUNK)
+            np_push_dpos(mut b, pos)
+            b.push_u64_le(copy_uuid.hi); b.push_u64_le(copy_uuid.lo)
+            b.push_u16_le(chunk_idx)
+            b.push_u16_le(chunk_total)
+            let sn: str = sanitize_template_name(name)
+            b.push_u16_le(sn.len().to_u16())
+            b.push_str(sn)
+            b.push_bytes(data.view_of())
+        },
+        .SetConfig { cfg } => {
+            b.push_byte(C2S_SET_CONFIG)
+            np_push_cfg(mut b, cfg.clamped())
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Strictly decodes and validates a `C2sPacket` (fails closed on spoofed/out-of-range/trailing bytes).
+pub fn decode_c2s(raw: [u8]) -> Option<C2sPacket> {
+    if raw.len() < 2u64 || raw[0u64] != PROTO_VER { return .None }
+    let op: u8 = raw[1u64]
+    if op == C2S_ANCHOR { return if raw.len() == 2u64 { .Some(.Anchor) } else { .None } }
+    if op == C2S_UNDO { return if raw.len() == 2u64 { .Some(.Undo) } else { .None } }
+    if op == C2S_CUT { return if raw.len() == 2u64 { .Some(.Cut) } else { .None } }
+    if op == C2S_ROTATE { return if raw.len() == 2u64 { .Some(.Rotate) } else { .None } }
+    if op == C2S_MODE_SWITCH {
+        if raw.len() != 4u64 || raw[3u64] > 1u8 { return .None }
+        let .Some(m) = mode_from_u8(raw[2u64]) else { return .None }
+        return .Some(.ModeSwitch { mode: m, rotate: raw[3u64] == 1u8 })
+    }
+    if op == C2S_RANGE_CHANGE {
+        if raw.len() != 3u64 { return .None }
+        let r: i32 = raw[2u64].to_i32()
+        if r < MIN_GADGET_RANGE || r > MAX_GADGET_RANGE { return .None }
+        return .Some(.RangeChange { range: r })
+    }
+    if op == C2S_RENDER_CHANGE {
+        if raw.len() != 3u64 { return .None }
+        let .Some(rt) = render_type_from_u8(raw[2u64]) else { return .None }
+        return .Some(.RenderChange { render_type: rt })
+    }
+    if op == C2S_TOGGLE_SETTING {
+        if raw.len() != 3u64 { return .None }
+        let .Some(s) = toggle_from_u8(raw[2u64]) else { return .None }
+        return .Some(.ToggleSetting { setting: s })
+    }
+    if op == C2S_COPY_COORDS {
+        if raw.len() != 26u64 { return .None }
+        let st: BlockPos = bpos(wire.get_i32_le(raw, 2u64), wire.get_i32_le(raw, 6u64), wire.get_i32_le(raw, 10u64))
+        let en: BlockPos = bpos(wire.get_i32_le(raw, 14u64), wire.get_i32_le(raw, 18u64), wire.get_i32_le(raw, 22u64))
+        if !valid_world_coord(st) || !valid_world_coord(en) { return .None }
+        return .Some(.CopyCoords { start: st, end: en })
+    }
+    if op == C2S_RELATIVE_PASTE {
+        if raw.len() != 14u64 { return .None }
+        let ox: i32 = wire.get_i32_le(raw, 2u64)
+        let oy: i32 = wire.get_i32_le(raw, 6u64)
+        let oz: i32 = wire.get_i32_le(raw, 10u64)
+        if ox < -MAX_RELATIVE_PASTE || ox > MAX_RELATIVE_PASTE
+            || oy < -MAX_RELATIVE_PASTE || oy > MAX_RELATIVE_PASTE
+            || oz < -MAX_RELATIVE_PASTE || oz > MAX_RELATIVE_PASTE {
+            return .None
+        }
+        return .Some(.RelativePaste { offset: bpos(ox, oy, oz) })
+    }
+    if op == C2S_DESTRUCTION_RANGES {
+        if raw.len() != 7u64 { return .None }
+        let l: i32 = raw[2u64].to_i32()
+        let r: i32 = raw[3u64].to_i32()
+        let u: i32 = raw[4u64].to_i32()
+        let d: i32 = raw[5u64].to_i32()
+        let dp: i32 = raw[6u64].to_i32()
+        if l > MAX_DESTRUCTION_SLIDER || r > MAX_DESTRUCTION_SLIDER
+            || u > MAX_DESTRUCTION_SLIDER || d > MAX_DESTRUCTION_SLIDER
+            || dp > MAX_DESTRUCTION_SLIDER {
+            return .None
+        }
+        return .Some(.DestructionRanges { left: l, right: r, up: u, down: d, depth: dp })
+    }
+    if op == C2S_REQUEST_COPY_DATA {
+        if raw.len() != 34u64 { return .None }
+        let gu: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 2u64), lo: wire.get_u64_le(raw, 10u64) }
+        let cu: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 18u64), lo: wire.get_u64_le(raw, 26u64) }
+        if uuid_is_nil(gu) { return .None }
+        return .Some(.RequestCopyData { gadget_uuid: gu, copy_uuid: cu })
+    }
+    if op == C2S_UPDATE_TM {
+        if raw.len() < 21u64 { return .None }
+        let pos: DimPos = np_read_dpos(raw, 2u64)
+        let mode: u8 = raw[18u64]
+        if mode > 1u8 { return .None }
+        let nlen: u64 = wire.get_u16_le(raw, 19u64).to_u64()
+        if nlen > MAX_TEMPLATE_NAME_BYTES || 21u64 + nlen != raw.len() { return .None }
+        let nm: str = match try { std.text.from_utf8_slice(raw[21u64..raw.len()])? } {
+            .Ok(v) => sanitize_template_name(v),
+            .Err(_) => return .None,
+        }
+        return .Some(.UpdateTemplateManager { pos, mode, name: move nm })
+    }
+    if op == C2S_TM_SLOT_CLICK {
+        if raw.len() != 20u64 { return .None }
+        let pos: DimPos = np_read_dpos(raw, 2u64)
+        let slot: u8 = raw[18u64]
+        let action: u8 = raw[19u64]
+        if slot >= 38u8 || action > TM_CLICK_QUICK { return .None }
+        return .Some(.TmSlotClick { pos, slot, action })
+    }
+    if op == C2S_TM_CLOSE {
+        if raw.len() != 18u64 { return .None }
+        return .Some(.TmClose { pos: np_read_dpos(raw, 2u64) })
+    }
+    if op == C2S_SEND_PASTE_CHUNK {
+        if raw.len() < 40u64 { return .None }
+        let pos: DimPos = np_read_dpos(raw, 2u64)
+        let cu: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 18u64), lo: wire.get_u64_le(raw, 26u64) }
+        let ci: u16 = wire.get_u16_le(raw, 34u64)
+        let ct: u16 = wire.get_u16_le(raw, 36u64)
+        let nlen: u64 = wire.get_u16_le(raw, 38u64).to_u64()
+        if ct == 0u16 || ct > COPY_MAX_CHUNKS || ci >= ct { return .None }
+        if nlen > MAX_TEMPLATE_NAME_BYTES || 40u64 + nlen > raw.len() { return .None }
+        let dlen: u64 = raw.len() - (40u64 + nlen)
+        if dlen > COPY_CHUNK_BYTES { return .None }
+        let nm: str = match try { std.text.from_utf8_slice(raw[40u64..(40u64 + nlen)])? } {
+            .Ok(v) => sanitize_template_name(v),
+            .Err(_) => return .None,
+        }
+        let data: Vec<u8> = Vec.with_capacity<u8>(dlen)
+        let i: u64 = 0u64
+        while i < dlen { data.push(raw[40u64 + nlen + i]); i += 1u64 }
+        return .Some(.SendPasteChunk { pos, copy_uuid: cu, chunk_idx: ci, chunk_total: ct, name: move nm, data: move data })
+    }
+    if op == C2S_SET_CONFIG {
+        if raw.len() != 46u64 { return .None }
+        return .Some(.SetConfig { cfg: np_read_cfg(raw, 2u64) })
+    }
+    .None
+}
+
+/// Encodes an `S2cPacket` into wire bytes.
+pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(PROTO_VER)
+    match pkt {
+        .CopyDataChunk { gadget_uuid, copy_uuid, chunk_idx, chunk_total, data } => {
+            b.push_byte(S2C_COPY_DATA_CHUNK)
+            b.push_u64_le(gadget_uuid.hi); b.push_u64_le(gadget_uuid.lo)
+            b.push_u64_le(copy_uuid.hi); b.push_u64_le(copy_uuid.lo)
+            b.push_u16_le(chunk_idx)
+            b.push_u16_le(chunk_total)
+            b.push_bytes(data.view_of())
+        },
+        .OpenScreen { screen_id, slot } => {
+            b.push_byte(S2C_OPEN_SCREEN)
+            b.push_u16_le(screen_id)
+            b.push_u16_le(slot)
+        },
+        .TmState { snap } => {
+            b.push_byte(S2C_TM_STATE)
+            np_push_dpos(mut b, snap.pos)
+            b.push_byte(if snap.open_now { 1u8 } else { 0u8 })
+            b.push_u64_le(snap.s0_hash); b.push_u32_le(snap.s0_count); b.push_u32_le(snap.s0_meta)
+            b.push_u64_le(snap.s0_uuid.hi); b.push_u64_le(snap.s0_uuid.lo)
+            b.push_u64_le(snap.s0_copy_uuid.hi); b.push_u64_le(snap.s0_copy_uuid.lo)
+            b.push_u64_le(snap.s1_hash); b.push_u32_le(snap.s1_count); b.push_u32_le(snap.s1_meta)
+            b.push_u64_le(snap.s1_uuid.hi); b.push_u64_le(snap.s1_uuid.lo)
+            b.push_u64_le(snap.s1_copy_uuid.hi); b.push_u64_le(snap.s1_copy_uuid.lo)
+            b.push_u64_le(snap.cur_hash); b.push_u32_le(snap.cur_count); b.push_u32_le(snap.cur_meta)
+            let sn: str = sanitize_template_name(snap.template_name)
+            b.push_u16_le(sn.len().to_u16())
+            b.push_str(sn)
+        },
+        .RenderBlockBatch { deltas } => {
+            b.push_byte(S2C_RENDER_BLOCK_BATCH)
+            let n: u64 = if deltas.len() > 256u64 { 256u64 } else { deltas.len() }
+            b.push_u16_le(n.to_u16())
+            let i: u64 = 0u64
+            while i < n {
+                let d: RenderBlockDelta = deltas[i]
+                np_push_dpos(mut b, d.pos)
+                let fl: u8 = (if d.removed { 1u8 } else { 0u8 }) | (if d.shrinking { 2u8 } else { 0u8 })
+                b.push_byte(fl)
+                b.push_byte(d.draw_size)
+                b.push_byte(render_type_to_u8(d.render_type))
+                b.push_byte(0u8)
+                b.push_u32_le(d.state_id)
+                i += 1u64
+            }
+        },
+        .ConfigSync { cfg } => {
+            b.push_byte(S2C_CONFIG_SYNC)
+            np_push_cfg(mut b, cfg.clamped())
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Strictly decodes an `S2cPacket`.
+pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
+    if raw.len() < 2u64 || raw[0u64] != PROTO_VER { return .None }
+    let op: u8 = raw[1u64]
+    if op == S2C_COPY_DATA_CHUNK {
+        if raw.len() < 38u64 { return .None }
+        let gu: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 2u64), lo: wire.get_u64_le(raw, 10u64) }
+        let cu: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 18u64), lo: wire.get_u64_le(raw, 26u64) }
+        let ci: u16 = wire.get_u16_le(raw, 34u64)
+        let ct: u16 = wire.get_u16_le(raw, 36u64)
+        let dlen: u64 = raw.len() - 38u64
+        if ct == 0u16 || ct > COPY_MAX_CHUNKS || ci >= ct || dlen > COPY_CHUNK_BYTES { return .None }
+        let data: Vec<u8> = Vec.with_capacity<u8>(dlen)
+        let i: u64 = 0u64
+        while i < dlen { data.push(raw[38u64 + i]); i += 1u64 }
+        return .Some(.CopyDataChunk { gadget_uuid: gu, copy_uuid: cu, chunk_idx: ci, chunk_total: ct, data: move data })
+    }
+    if op == S2C_OPEN_SCREEN {
+        if raw.len() != 6u64 { return .None }
+        return .Some(.OpenScreen { screen_id: wire.get_u16_le(raw, 2u64), slot: wire.get_u16_le(raw, 4u64) })
+    }
+    if op == S2C_TM_STATE {
+        // 2 + 16 (pos) + 1 (open) + 48 (s0) + 48 (s1) + 16 (cur) + 2 (nlen) = 133
+        if raw.len() < 133u64 { return .None }
+        let pos: DimPos = np_read_dpos(raw, 2u64)
+        let open_now: bool = raw[18u64] == 1u8
+        let s0_hash: u64 = wire.get_u64_le(raw, 19u64)
+        let s0_count: u32 = wire.get_u32_le(raw, 27u64)
+        let s0_meta: u32 = wire.get_u32_le(raw, 31u64)
+        let s0_uuid: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 35u64), lo: wire.get_u64_le(raw, 43u64) }
+        let s0_cu: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 51u64), lo: wire.get_u64_le(raw, 59u64) }
+        let s1_hash: u64 = wire.get_u64_le(raw, 67u64)
+        let s1_count: u32 = wire.get_u32_le(raw, 75u64)
+        let s1_meta: u32 = wire.get_u32_le(raw, 79u64)
+        let s1_uuid: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 83u64), lo: wire.get_u64_le(raw, 91u64) }
+        let s1_cu: Uuid128 = Uuid128 { hi: wire.get_u64_le(raw, 99u64), lo: wire.get_u64_le(raw, 107u64) }
+        let cur_hash: u64 = wire.get_u64_le(raw, 115u64)
+        let cur_count: u32 = wire.get_u32_le(raw, 123u64)
+        let cur_meta: u32 = wire.get_u32_le(raw, 127u64)
+        let nlen: u64 = wire.get_u16_le(raw, 131u64).to_u64()
+        if nlen > MAX_TEMPLATE_NAME_BYTES || 133u64 + nlen != raw.len() { return .None }
+        let nm: str = match try { std.text.from_utf8_slice(raw[133u64..raw.len()])? } {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        return .Some(.TmState {
+            snap: TmSlotSnapshot {
+                pos, open_now,
+                s0_hash, s0_count, s0_meta, s0_uuid, s0_copy_uuid: s0_cu,
+                s1_hash, s1_count, s1_meta, s1_uuid, s1_copy_uuid: s1_cu,
+                template_name: move nm,
+                cur_hash, cur_count, cur_meta,
+            },
+        })
+    }
+    if op == S2C_RENDER_BLOCK_BATCH {
+        if raw.len() < 4u64 { return .None }
+        let n: u64 = wire.get_u16_le(raw, 2u64).to_u64()
+        if n > 256u64 || 4u64 + n * 24u64 != raw.len() { return .None }
+        let deltas: Vec<RenderBlockDelta> = Vec.with_capacity<RenderBlockDelta>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let o: u64 = 4u64 + i * 24u64
+            let fl: u8 = raw[o + 16u64]
+            let .Some(rt) = render_type_from_u8(raw[o + 18u64]) else { return .None }
+            deltas.push(RenderBlockDelta {
+                pos: np_read_dpos(raw, o),
+                removed: (fl & 1u8) != 0u8,
+                draw_size: raw[o + 17u64],
+                render_type: rt,
+                shrinking: (fl & 2u8) != 0u8,
+                state_id: wire.get_u32_le(raw, o + 20u64),
+            })
+            i += 1u64
+        }
+        return .Some(.RenderBlockBatch { deltas: move deltas })
+    }
+    if op == S2C_CONFIG_SYNC {
+        if raw.len() != 46u64 { return .None }
+        return .Some(.ConfigSync { cfg: np_read_cfg(raw, 2u64) })
+    }
+    .None
+}
+
+/// Sends a `C2sPacket` to the server.
+pub fn send_c2s(pkt: C2sPacket) -> bool needs { marrow.Net } {
+    let raw: Vec<u8> = encode_c2s(pkt)
+    marrow.Net.send_server(net_channel_c2s(), raw.view_of())
+}
+
+/// Sends an `S2cPacket` to `player_id`.
+pub fn send_s2c(player_id: u32, pkt: S2cPacket) -> bool needs { marrow.Net } {
+    let raw: Vec<u8> = encode_s2c(pkt)
+    marrow.Net.send_player(player_id, net_channel_s2c(), raw.view_of())
+}
+
+/// Sends a `StatePos` slice to `player_id` as 1 or more ordered `S2cPacket.CopyDataChunk` frames.
+pub fn send_copy_data_to_player(
+    player_id: u32,
+    gadget_uuid: Uuid128,
+    copy_uuid: Uuid128,
+    list: [StatePos],
+) -> bool needs { marrow.Net } {
+    let .Some(pw) = encode_packed_wire(list) else { return false }
+    let total_u64: u64 = (pw.len() + COPY_CHUNK_BYTES - 1u64) / COPY_CHUNK_BYTES
+    let total: u16 = if total_u64 == 0u64 { 1u16 } else if total_u64 > COPY_MAX_CHUNKS.to_u64() { return false } else { total_u64.to_u16() }
+    let ci: u16 = 0u16
+    while ci < total {
+        let s: u64 = ci.to_u64() * COPY_CHUNK_BYTES
+        let e: u64 = if s + COPY_CHUNK_BYTES > pw.len() { pw.len() } else { s + COPY_CHUNK_BYTES }
+        let chunk: Vec<u8> = Vec.with_capacity<u8>(e - s)
+        let k: u64 = s
+        while k < e { chunk.push(pw[k]); k += 1u64 }
+        let ok: bool = send_s2c(player_id, .CopyDataChunk {
+            gadget_uuid,
+            copy_uuid,
+            chunk_idx: ci,
+            chunk_total: total,
+            data: move chunk,
+        })
+        if !ok { return false }
+        ci += 1u16
+    }
+    true
+}

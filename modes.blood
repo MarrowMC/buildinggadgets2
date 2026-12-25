@@ -1,0 +1,752 @@
+namespace buildinggadgets2
+
+// Mode geometry, connected-area BFS, Destruction area calculation, 90-degree
+// structure rotation, and gadget raycasting matching upstream `util/modes/*`,
+// `GadgetUtils.getDestructionArea`, `StatePos.rotate90Degrees`, and `VectorHelper`.
+
+/// Player pose and capability snapshot used by mode collection (client and server).
+@derive(Copy)
+pub struct PlayerModeCtx {
+    /// Player entity ID (`marrow.LOCAL_PLAYER_ID` on client).
+    pub player_id: u32
+    /// Active dimension ID.
+    pub dim: i32
+    /// Player feet world position.
+    pub pos: marrow.Vec3d
+    /// Player eye height in blocks (e.g. `1.62`, `1.27` sneaking).
+    pub eye_height: f64
+    /// Player yaw in degrees (Minecraft convention: `0 = +Z/South`, `90 = -X/West`).
+    pub yaw: f32
+    /// Player pitch in degrees (`-90 = up`, `+90 = down`).
+    pub pitch: f32
+    /// Horizontal facing direction (`DIR_NORTH`, `DIR_SOUTH`, `DIR_WEST`, `DIR_EAST`).
+    pub horiz_facing: u8
+    /// `true` in Creative mode.
+    pub creative: bool
+    /// `true` when the player is allowed to build (not Adventure/Spectator).
+    pub may_build: bool
+    /// `true` when executing on the authoritative server (enables `player_may_interact` & `world_border`).
+    pub is_server: bool
+}
+
+/// Pure axis-aligned inclusive integer bounding box.
+@derive(Copy, Eq)
+pub struct IntBox {
+    /// Minimum X (inclusive).
+    pub min_x: i32
+    /// Minimum Y (inclusive).
+    pub min_y: i32
+    /// Minimum Z (inclusive).
+    pub min_z: i32
+    /// Maximum X (inclusive).
+    pub max_x: i32
+    /// Maximum Y (inclusive).
+    pub max_y: i32
+    /// Maximum Z (inclusive).
+    pub max_z: i32
+}
+
+/// Error returned when a Copy/Cut/Template bounding box exceeds upstream limits.
+@derive(Copy, Eq)
+pub enum AreaError {
+    /// One axis exceeded `MAX_COPY_AXIS` (`axis`: `0=x, 1=y, 2=z`, `actual`: span).
+    AxisTooLarge {
+        /// Axis index (`0=x, 1=y, 2=z`).
+        axis: u8
+        /// Actual axis span (`max - min`).
+        actual: i64
+    }
+    /// Total block count exceeded `MAX_COPY_BLOCKS`.
+    VolumeTooLarge {
+        /// Actual inclusive block count.
+        actual: u64
+    }
+}
+
+/// Builds a normalized inclusive `IntBox` from two arbitrary corners.
+@budget(max_heap_allocs: 0)
+pub fn int_box_from_corners(a: BlockPos, b: BlockPos) -> IntBox {
+    IntBox {
+        min_x: if a.x <= b.x { a.x } else { b.x },
+        min_y: if a.y <= b.y { a.y } else { b.y },
+        min_z: if a.z <= b.z { a.z } else { b.z },
+        max_x: if a.x >= b.x { a.x } else { b.x },
+        max_y: if a.y >= b.y { a.y } else { b.y },
+        max_z: if a.z >= b.z { a.z } else { b.z },
+    }
+}
+
+/// Validates `box` against `MAX_COPY_AXIS` (500) and `MAX_COPY_BLOCKS` (100,000), returning
+/// the exact inclusive volume without integer overflow.
+@budget(max_heap_allocs: 0)
+pub fn validate_copy_box(b: IntBox) -> Result<u64, AreaError> {
+    let sx: i64 = b.max_x.to_i64() - b.min_x.to_i64()
+    let sy: i64 = b.max_y.to_i64() - b.min_y.to_i64()
+    let sz: i64 = b.max_z.to_i64() - b.min_z.to_i64()
+    let lim: i64 = MAX_COPY_AXIS.to_i64()
+    if sx > lim { return .Err(.AxisTooLarge { axis: 0u8, actual: sx }) }
+    if sy > lim { return .Err(.AxisTooLarge { axis: 1u8, actual: sy }) }
+    if sz > lim { return .Err(.AxisTooLarge { axis: 2u8, actual: sz }) }
+    let wx: u64 = (sx + 1i64).to_u64()
+    let wy: u64 = (sy + 1i64).to_u64()
+    let wz: u64 = (sz + 1i64).to_u64()
+    let vol: u64 = wx * wy * wz
+    if vol > MAX_COPY_BLOCKS {
+        return .Err(.VolumeTooLarge { actual: vol })
+    }
+    .Ok(vol)
+}
+
+/// Computes `GadgetUtils.getSquareArea(pos, face, bound)` as an inclusive `IntBox`.
+@budget(max_heap_allocs: 0)
+pub fn square_area(pos: BlockPos, face: u8, bound: i32) -> IntBox {
+    let ax: u8 = dir_axis(face)
+    if ax == 1u8 {
+        IntBox {
+            min_x: sat_sub_i32(pos.x, bound),
+            min_y: pos.y,
+            min_z: sat_sub_i32(pos.z, bound),
+            max_x: sat_add_i32(pos.x, bound),
+            max_y: pos.y,
+            max_z: sat_add_i32(pos.z, bound),
+        }
+    } else if ax == 2u8 {
+        IntBox {
+            min_x: sat_sub_i32(pos.x, bound),
+            min_y: sat_sub_i32(pos.y, bound),
+            min_z: pos.z,
+            max_x: sat_add_i32(pos.x, bound),
+            max_y: sat_add_i32(pos.y, bound),
+            max_z: pos.z,
+        }
+    } else {
+        IntBox {
+            min_x: pos.x,
+            min_y: sat_sub_i32(pos.y, bound),
+            min_z: sat_sub_i32(pos.z, bound),
+            max_x: pos.x,
+            max_y: sat_add_i32(pos.y, bound),
+            max_z: sat_add_i32(pos.z, bound),
+        }
+    }
+}
+
+/// Computes the inclusive `IntBox` for the Destruction Gadget (returns `.None` when `depth <= 0`).
+@budget(max_heap_allocs: 0)
+pub fn destruction_box(
+    pos: BlockPos,
+    face: u8,
+    player_facing: u8,
+    left_n: i32,
+    right_n: i32,
+    up_n: i32,
+    down_n: i32,
+    depth_n: i32,
+) -> Option<IntBox> {
+    let depth: i32 = clamp_i32(depth_n, 0i32, MAX_DESTRUCTION_SLIDER)
+    if depth <= 0i32 { return .None }
+    let l: i32 = clamp_i32(left_n, 0i32, MAX_DESTRUCTION_SLIDER)
+    let r: i32 = clamp_i32(right_n, 0i32, MAX_DESTRUCTION_SLIDER)
+    let u: i32 = clamp_i32(up_n, 0i32, MAX_DESTRUCTION_SLIDER)
+    let d: i32 = clamp_i32(down_n, 0i32, MAX_DESTRUCTION_SLIDER)
+    let vertical: bool = dir_is_vertical(face)
+    let up_dir: u8 = if vertical { player_facing } else { DIR_UP }
+    let down_dir: u8 = dir_opposite(up_dir)
+    let right_dir: u8 = if vertical { dir_cw(up_dir) } else { dir_ccw(face) }
+    let left_dir: u8 = dir_opposite(right_dir)
+    let first: BlockPos = bpos_rel(bpos_rel(pos, left_dir, l), up_dir, u)
+    let second: BlockPos = bpos_rel(bpos_rel(bpos_rel(pos, right_dir, r), down_dir, d), dir_opposite(face), depth - 1i32)
+    .Some(int_box_from_corners(first, second))
+}
+
+/// Converts Minecraft `yaw` degrees into the 4-way horizontal facing (`Direction.fromYRot`).
+@budget(max_heap_allocs: 0)
+pub fn horiz_facing_from_yaw(yaw: f32) -> u8 {
+    let y: f64 = if std.f32.is_finite(yaw) { yaw.to_f64() } else { 0.0f64 }
+    let q: i64 = std.f64.floor(y / 90.0f64 + 0.5f64).to_i64()
+    let idx: i64 = ((q % 4i64) + 4i64) % 4i64
+    match idx {
+        0i64 => DIR_SOUTH,
+        1i64 => DIR_WEST,
+        2i64 => DIR_NORTH,
+        _ => DIR_EAST,
+    }
+}
+
+/// Computes a unit Minecraft look vector from `(yaw, pitch)` in degrees.
+@budget(max_heap_allocs: 0)
+pub fn look_dir_from_yaw_pitch(yaw: f32, pitch: f32) -> marrow.Vec3d {
+    let deg2rad: f64 = 0.017453292519943295f64
+    let yr: f64 = (if std.f32.is_finite(yaw) { yaw.to_f64() } else { 0.0f64 }) * deg2rad
+    let pr: f64 = (if std.f32.is_finite(pitch) { pitch.to_f64() } else { 0.0f64 }) * deg2rad
+    let cp: f64 = std.f64.cos(pr)
+    marrow.Vec3d {
+        x: -std.f64.sin(yr) * cp,
+        y: -std.f64.sin(pr),
+        z: std.f64.cos(yr) * cp,
+    }
+}
+
+/// Builds a `PlayerModeCtx` from live `WorldRead` queries.
+pub fn read_player_mode_ctx(player_id: u32, is_server: bool, creative_hint: bool) -> PlayerModeCtx needs { marrow.WorldRead } {
+    let dim: i32 = marrow.WorldRead.player_dim(player_id)
+    let (pos, yaw, pitch) = match marrow.WorldRead.player_pose(player_id) {
+        .Some(t) => t,
+        .None => (marrow.WorldRead.player_pos(player_id), 0.0f32, 0.0f32),
+    }
+    let creative: bool = creative_hint
+    let may_build: bool = true
+    let sneaking: bool = false
+    if marrow.WorldRead.player_vitals(player_id) is .Some(v) {
+        sneaking = (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+        if v.game_mode == marrow.GAME_MODE_CREATIVE {
+            creative = true
+            may_build = true
+        } else if v.game_mode == marrow.GAME_MODE_SURVIVAL {
+            creative = false
+            may_build = true
+        } else if v.game_mode == marrow.GAME_MODE_ADVENTURE || v.game_mode == marrow.GAME_MODE_SPECTATOR {
+            creative = false
+            may_build = false
+        }
+    }
+    let eye_h: f64 = match marrow.WorldRead.player_eye_height(player_id) {
+        .Some(h) => if std.f32.is_finite(h) && h > 0.0f32 { h.to_f64() } else { 1.62f64 },
+        .None => if sneaking { 1.27f64 } else { 1.62f64 },
+    }
+    PlayerModeCtx {
+        player_id,
+        dim,
+        pos,
+        eye_height: eye_h,
+        yaw,
+        pitch,
+        horiz_facing: horiz_facing_from_yaw(yaw),
+        creative,
+        may_build,
+        is_server,
+    }
+}
+
+/// Raycasts from `pctx`'s eyes up to `range` blocks (matching `VectorHelper.getLookingAt`).
+pub fn raycast_gadget(pctx: PlayerModeCtx, range: i32, hit_fluids: bool) -> Option<marrow.BlockHit> needs { marrow.WorldRead } {
+    let origin: marrow.Vec3d = marrow.Vec3d {
+        x: pctx.pos.x,
+        y: pctx.pos.y + pctx.eye_height,
+        z: pctx.pos.z,
+    }
+    let dir: marrow.Vec3d = look_dir_from_yaw_pitch(pctx.yaw, pctx.pitch)
+    let max_d: f32 = clamp_i32(range, CFG_RAYTRACE_MIN, CFG_RAYTRACE_MAX).to_f32()
+    let flags: u32 = marrow.RAYCAST_OUTLINE | (if hit_fluids { marrow.RAYCAST_HIT_FLUIDS } else { 0u32 })
+    marrow.WorldRead.raycast_shapes(pctx.dim, origin, dir, max_d, flags)
+}
+
+/// Generates pure, unfiltered relative candidate offsets for `mode` (no world reads).
+/// Caller passes a reusable `out` vector (cleared before filling) for zero steady-state allocations.
+@budget(max_heap_allocs: 0)
+pub fn collect_mode_candidates_into(
+    mode: ModeId,
+    is_exchanging: bool,
+    hit_side: u8,
+    start: BlockPos,
+    player_pos: marrow.Vec3d,
+    eye_height: f64,
+    player_facing: u8,
+    range_in: i32,
+    place_on_top: bool,
+    mut out: Vec<BlockPos>,
+    cap_limit: u64,
+) {
+    out.clear()
+    let range: i32 = clamp_i32(range_in, MIN_GADGET_RANGE, MAX_GADGET_RANGE)
+    let side_in: u8 = if hit_side < 6u8 { hit_side } else { DIR_UP }
+    match mode {
+        .BuildToMe => {
+            let ax: u8 = dir_axis(side_in)
+            let pbx: i32 = std.f64.floor(player_pos.x).to_i32()
+            let pby: i32 = if place_on_top {
+                (player_pos.y + eye_height).to_i32()
+            } else {
+                std.f64.floor(player_pos.y).to_i32()
+            }
+            let pbz: i32 = std.f64.floor(player_pos.z).to_i32()
+            let sc: i32 = if ax == 0u8 { start.x } else if ax == 1u8 { start.y } else { start.z }
+            let pc: i32 = if ax == 0u8 { pbx } else if ax == 1u8 { pby } else { pbz }
+            let raw_diff: i64 = sc.to_i64() - pc.to_i64()
+            let abs_diff: i64 = if raw_diff < 0i64 { -raw_diff } else { raw_diff }
+            let diff: i32 = if abs_diff > 32i64 { 32i32 } else { abs_diff.to_i32() }
+            let i: i32 = 1i32
+            while i < diff && out.len() < cap_limit {
+                out.push(bpos_rel(ZERO_POS, side_in, i))
+                i += 1i32
+            }
+        },
+        .Grid => {
+            let r: i32 = range + 1i32
+            let dy: i32 = if place_on_top { 1i32 } else { 0i32 }
+            let lo: i32 = (r * -7i32) / 5i32
+            let hi: i32 = (r * 7i32) / 5i32
+            let step: i32 = ((r - 2i32) % 6i32) + 2i32
+            let x: i32 = lo
+            while x <= hi {
+                if (x % step) == 0i32 {
+                    let z: i32 = lo
+                    while z <= hi && out.len() < cap_limit {
+                        if (z % step) == 0i32 {
+                            out.push(bpos(x, dy, z))
+                        }
+                        z += 1i32
+                    }
+                }
+                x += 1i32
+            }
+        },
+        .HorizontalRow => {
+            let start_off: BlockPos = if place_on_top { bpos(0i32, 1i32, 0i32) } else { ZERO_POS }
+            let side: u8 = if dir_is_vertical(side_in) { player_facing } else { dir_opposite(side_in) }
+            if !is_exchanging {
+                let i: i32 = 0i32
+                while i < range && out.len() < cap_limit {
+                    out.push(bpos_rel(start_off, side, i))
+                    i += 1i32
+                }
+            } else {
+                let eside: u8 = dir_cw(side)
+                let half: i32 = range / 2i32
+                let i: i32 = -half
+                while i <= half && out.len() < cap_limit {
+                    out.push(bpos_rel(start_off, eside, i))
+                    i += 1i32
+                }
+            }
+        },
+        .HorizontalWall => {
+            let half: i32 = range / 2i32
+            if dir_is_vertical(side_in) {
+                let dy: i32 = if place_on_top { 1i32 } else { 0i32 }
+                let i: i32 = -half
+                while i <= half {
+                    let j: i32 = -half
+                    while j <= half && out.len() < cap_limit {
+                        out.push(bpos(-i, dy, j))
+                        j += 1i32
+                    }
+                    i += 1i32
+                }
+            } else {
+                let ax: u8 = dir_axis(side_in)
+                let i: i32 = 1i32
+                while i <= range {
+                    let val: i32 = invert_on_face(side_in, i)
+                    let j: i32 = -half
+                    while j <= half && out.len() < cap_limit {
+                        if ax == 0u8 {
+                            out.push(bpos(val, 0i32, j))
+                        } else {
+                            out.push(bpos(j, 0i32, val))
+                        }
+                        j += 1i32
+                    }
+                    i += 1i32
+                }
+            }
+        },
+        .Stairs => {
+            let side: u8 = if dir_is_vertical(side_in) { dir_opposite(player_facing) } else { side_in }
+            let sy: f64 = start.y.to_f64()
+            let i: i32 = 0i32
+            while i < range && out.len() < cap_limit {
+                if sy < player_pos.y && !dir_is_vertical(side_in) {
+                    let sgn: i32 = if side_in == DIR_EAST || side_in == DIR_SOUTH { 1i32 } else { -1i32 }
+                    let shift: i32 = (i + 1i32) * sgn
+                    let ax: u8 = dir_axis(side_in)
+                    let dy: i32 = if place_on_top { -i } else { -(i + 1i32) }
+                    out.push(bpos(
+                        if ax == 0u8 { shift } else { 0i32 },
+                        dy,
+                        if ax == 2u8 { shift } else { 0i32 },
+                    ))
+                } else {
+                    let sgn: i32 = if side == DIR_EAST || side == DIR_SOUTH { -1i32 } else { 1i32 }
+                    let shift: i32 = i * sgn
+                    if sy < player_pos.y - 2.0f64 {
+                        shift = -shift
+                    }
+                    let ax: u8 = dir_axis(side)
+                    let dy: i32 = (if sy > player_pos.y + 1.0f64 { -i } else { i }) + (if place_on_top { 1i32 } else { 0i32 })
+                    out.push(bpos(
+                        if ax == 0u8 { shift } else { 0i32 },
+                        dy,
+                        if ax == 2u8 { shift } else { 0i32 },
+                    ))
+                }
+                i += 1i32
+            }
+        },
+        .Surface => {
+            let bound: i32 = range / 2i32
+            let center: BlockPos = if is_exchanging { ZERO_POS } else { bpos_rel(ZERO_POS, side_in, 1i32) }
+            let bx: IntBox = square_area(center, side_in, bound)
+            let z: i32 = bx.min_z
+            while z <= bx.max_z {
+                let y: i32 = bx.min_y
+                while y <= bx.max_y {
+                    let x: i32 = bx.min_x
+                    while x <= bx.max_x && out.len() < cap_limit {
+                        out.push(bpos(x, y, z))
+                        x += 1i32
+                    }
+                    y += 1i32
+                }
+                z += 1i32
+            }
+        },
+        .VerticalColumn => {
+            let half: i32 = range / 2i32
+            if dir_is_vertical(side_in) {
+                if is_exchanging {
+                    let i: i32 = -half
+                    while i <= half && out.len() < cap_limit {
+                        out.push(bpos_rel(ZERO_POS, player_facing, i))
+                        i += 1i32
+                    }
+                } else {
+                    let i: i32 = 1i32
+                    while i <= range && out.len() < cap_limit {
+                        out.push(bpos_rel(ZERO_POS, side_in, i))
+                        i += 1i32
+                    }
+                }
+            } else {
+                let i: i32 = -half
+                while i <= half && out.len() < cap_limit {
+                    out.push(bpos(0i32, i, 0i32))
+                    i += 1i32
+                }
+            }
+        },
+        .VerticalWall => {
+            let size: i32 = range / 2i32
+            let side_ax: u8 = if dir_is_vertical(side_in) {
+                dir_axis(dir_opposite(player_facing))
+            } else {
+                dir_axis(side_in)
+            }
+            let sy: i32 = if dir_is_vertical(side_in) { 1i32 } else { -size }
+            let ey: i32 = if dir_is_vertical(side_in) {
+                ((range - 1i32) * (if side_in == DIR_DOWN { -1i32 } else { 1i32 })) + 1i32
+            } else {
+                size
+            }
+            let min_y: i32 = if sy <= ey { sy } else { ey }
+            let max_y: i32 = if sy >= ey { sy } else { ey }
+            let dx: i32 = if side_ax == 2u8 { size } else { 0i32 }
+            let dz: i32 = if side_ax == 0u8 { size } else { 0i32 }
+            let z: i32 = -dz
+            while z <= dz {
+                let y: i32 = min_y
+                while y <= max_y {
+                    let x: i32 = -dx
+                    while x <= dx && out.len() < cap_limit {
+                        out.push(bpos(x, y, z))
+                        x += 1i32
+                    }
+                    y += 1i32
+                }
+                z += 1i32
+            }
+        },
+        .Copy => {},
+        .Cut => {},
+        .Paste => {},
+    }
+}
+
+/// Filters `coords` to the component orthogonally connected to `start_rel` in the plane
+/// perpendicular to `hit_side` (mirrors `BaseMode.removeUnConnected`).
+pub fn remove_unconnected(start_rel: BlockPos, coords: [BlockPos], hit_side: u8) -> Vec<BlockPos> {
+    if coords.is_empty() { return Vec.new<BlockPos>() }
+    let allowed: Set<BlockPos> = Set.new<BlockPos>()
+    let i: u64 = 0u64
+    while i < coords.len() {
+        let _ = allowed.insert(coords[i])
+        i += 1u64
+    }
+    if !allowed.contains(start_rel) {
+        return Vec.new<BlockPos>()
+    }
+    let visited: Set<BlockPos> = Set.new<BlockPos>()
+    let queue: Vec<BlockPos> = Vec.with_capacity<BlockPos>(coords.len())
+    let _ = visited.insert(start_rel)
+    queue.push(start_rel)
+    let skip_ax: u8 = dir_axis(hit_side)
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur: BlockPos = queue[head]
+        head += 1u64
+        let d: u8 = 0u8
+        while d < 6u8 {
+            if dir_axis(d) != skip_ax {
+                let nxt: BlockPos = bpos_rel(cur, d, 1i32)
+                if allowed.contains(nxt) && !visited.contains(nxt) {
+                    let _ = visited.insert(nxt)
+                    queue.push(nxt)
+                }
+            }
+            d += 1u8
+        }
+    }
+    queue
+}
+
+/// Checks `BaseMode.isPosValid` + `isExchangingValid` for a single world coordinate `wp`.
+pub fn is_mode_pos_valid(
+    mut cat: BlockCatalog,
+    pctx: PlayerModeCtx,
+    gd: GadgetData,
+    is_exchanging: bool,
+    wp: BlockPos,
+    set_state_id: u32,
+    compare_state_id: u32,
+    min_y: i32,
+    max_y: i32,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if wp.y < min_y || wp.y >= max_y { return false }
+    if !pos_is_loaded(pctx.dim, wp) { return false }
+    if pctx.is_server {
+        if !within_world_border(pctx.dim, wp.x, wp.z) { return false }
+        if !marrow.WorldRead.player_may_interact(pctx.player_id, pctx.dim, wp.x, wp.y, wp.z) {
+            return false
+        }
+    }
+    let old_id: u32 = marrow.WorldRead.get_block(pctx.dim, wp.x, wp.y, wp.z)
+    if is_exchanging {
+        if cat.is_air(old_id) { return false }
+        if cat.is_render_block(old_id) { return false }
+        if !is_valid_block_state(mut cat, old_id) { return false }
+        let of: marrow.BlockFacts = cat.block_facts(old_id)
+        if facts_has_be(of) && !gd.get_toggle(.AffectTiles) { return false }
+        if gd.get_toggle(.Fuzzy) {
+            if old_id == set_state_id { return false }
+        } else {
+            if old_id != compare_state_id { return false }
+        }
+        return true
+    }
+    if cat.is_air(old_id) { return true }
+    let of: marrow.BlockFacts = cat.block_facts(old_id)
+    facts_is_replaceable(of)
+}
+
+/// Collects validated relative `BlockPos` offsets for Building or Exchanging gadgets
+/// (honoring `gd.anchor_list` when anchored, matching `BaseMode.collect`).
+pub fn collect_build_or_exchange_offsets(
+    mut cat: BlockCatalog,
+    pctx: PlayerModeCtx,
+    kind: GadgetKind,
+    gd: GadgetData,
+    hit_side: u8,
+    start: BlockPos,
+    set_state_id: u32,
+) -> Vec<BlockPos> needs { marrow.WorldRead, marrow.Data } {
+    if !pctx.may_build { return Vec.new<BlockPos>() }
+    if !gd.anchor_list.is_empty() {
+        let out: Vec<BlockPos> = Vec.with_capacity<BlockPos>(gd.anchor_list.len())
+        let i: u64 = 0u64
+        while i < gd.anchor_list.len() {
+            out.push(gd.anchor_list[i])
+            i += 1u64
+        }
+        return out
+    }
+    let is_ex: bool = kind == .Exchanging
+    let mode: ModeId = gd.effective_mode(kind)
+    let side: u8 = if hit_side < 6u8 { hit_side } else { DIR_UP }
+    let (min_y, max_y) = dim_y_bounds(pctx.dim)
+    let compare_id: u32 = marrow.WorldRead.get_block(pctx.dim, start.x, start.y, start.z)
+    let place_on_top: bool = gd.get_toggle(.PlaceOnTop)
+    let cands: Vec<BlockPos> = Vec.with_capacity<BlockPos>(MAX_ANCHOR_LIST)
+    collect_mode_candidates_into(
+        mode, is_ex, side, start, pctx.pos, pctx.eye_height,
+        pctx.horiz_facing, gd.range, place_on_top, mut cands, MAX_ANCHOR_LIST,
+    )
+    let out: Vec<BlockPos> = Vec.with_capacity<BlockPos>(cands.len())
+    let fuzzy: bool = gd.get_toggle(.Fuzzy)
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let rel: BlockPos = cands[i]
+        let wp: BlockPos = bpos_add(start, rel)
+        let ok: bool = true
+        // Upstream HorizontalWall (side face) also gates each row on its spine cell.
+        if mode == .HorizontalWall && !dir_is_vertical(side) {
+            let ax: u8 = dir_axis(side)
+            let spine: BlockPos = if ax == 0u8 { bpos(wp.x, start.y, start.z) } else { bpos(start.x, start.y, wp.z) }
+            if !is_mode_pos_valid(mut cat, pctx, gd, false, spine, set_state_id, compare_id, min_y, max_y) {
+                ok = false
+            }
+        }
+        if ok && !is_mode_pos_valid(mut cat, pctx, gd, is_ex, wp, set_state_id, compare_id, min_y, max_y) {
+            ok = false
+        }
+        if ok && mode == .Surface && !is_ex {
+            let below: BlockPos = bpos_rel(wp, dir_opposite(side), 1i32)
+            let bid: u32 = marrow.WorldRead.get_block(pctx.dim, below.x, below.y, below.z)
+            if fuzzy {
+                if cat.is_air(bid) { ok = false }
+            } else {
+                if bid != compare_id { ok = false }
+            }
+        }
+        if ok {
+            out.push(rel)
+        }
+        i += 1u64
+    }
+    if is_ex && gd.get_toggle(.ConnectedArea)
+        && (mode == .Surface || mode == .HorizontalRow || mode == .VerticalColumn) {
+        let start_rel: BlockPos = if mode == .HorizontalRow && place_on_top {
+            bpos(0i32, 1i32, 0i32)
+        } else {
+            ZERO_POS
+        }
+        return remove_unconnected(start_rel, out.view_of(), side)
+    }
+    out
+}
+
+/// Collects world-space positions eligible for Destruction Gadget removal, sorted nearest-first.
+pub fn collect_destruction_positions(
+    mut cat: BlockCatalog,
+    pctx: PlayerModeCtx,
+    gd: GadgetData,
+    start: BlockPos,
+    face: u8,
+) -> Vec<BlockPos> needs { marrow.WorldRead, marrow.Data } {
+    if !pctx.may_build { return Vec.new<BlockPos>() }
+    let side: u8 = if face < 6u8 { face } else { DIR_UP }
+    let .Some(bx) = destruction_box(start, side, pctx.horiz_facing, gd.left, gd.right, gd.up, gd.down, gd.depth) else {
+        return Vec.new<BlockPos>()
+    }
+    let (min_y, max_y) = dim_y_bounds(pctx.dim)
+    let affect_tiles: bool = gd.get_toggle(.AffectTiles)
+    let out: Vec<BlockPos> = Vec.new<BlockPos>()
+    let z: i32 = bx.min_z
+    while z <= bx.max_z {
+        let y: i32 = bx.min_y
+        while y <= bx.max_y {
+            if y >= min_y && y < max_y {
+                let x: i32 = bx.min_x
+                while x <= bx.max_x {
+                    let wp: BlockPos = bpos(x, y, z)
+                    if pos_is_loaded(pctx.dim, wp) {
+                        let perm_ok: bool = if pctx.is_server {
+                            within_world_border(pctx.dim, x, z)
+                                && marrow.WorldRead.player_may_interact(pctx.player_id, pctx.dim, x, y, z)
+                        } else {
+                            true
+                        }
+                        if perm_ok {
+                            let sid: u32 = marrow.WorldRead.get_block(pctx.dim, x, y, z)
+                            if is_valid_destroy_state(mut cat, sid) {
+                                let f: marrow.BlockFacts = cat.block_facts(sid)
+                                if !facts_has_be(f) || affect_tiles {
+                                    out.push(wp)
+                                }
+                            }
+                        }
+                    }
+                    x += 1i32
+                }
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    let pbx: i64 = std.f64.floor(pctx.pos.x).to_i64()
+    let pby: i64 = std.f64.floor(pctx.pos.y).to_i64()
+    let pbz: i64 = std.f64.floor(pctx.pos.z).to_i64()
+    out.sort_by { a, b =>
+        let da: i64 = dist_sq_i64(a, pbx, pby, pbz)
+        let db: i64 = dist_sq_i64(b, pbx, pby, pbz)
+        if da < db { .Less } else if da > db { .Greater } else { .Equal }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dist_sq_i64(p: BlockPos, ox: i64, oy: i64, oz: i64) -> i64 {
+    let dx: i64 = p.x.to_i64() - ox
+    let dy: i64 = p.y.to_i64() - oy
+    let dz: i64 = p.z.to_i64() - oz
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Collects a Copy-mode structure in `BlockPos.betweenClosed` order (`z` outer, `y` mid, `x` inner),
+/// relative to `copy_start`, cleaning each valid block state and writing `minecraft:air` for invalid ones.
+pub fn collect_copy_area(
+    mut cat: BlockCatalog,
+    dim: i32,
+    copy_start: BlockPos,
+    copy_end: BlockPos,
+) -> Result<Vec<StatePos>, AreaError> needs { marrow.WorldRead, marrow.Data } {
+    let bx: IntBox = int_box_from_corners(copy_start, copy_end)
+    let vol: u64 = match validate_copy_box(bx) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<StatePos> = Vec.with_capacity<StatePos>(vol)
+    let z: i32 = bx.min_z
+    while z <= bx.max_z {
+        let y: i32 = bx.min_y
+        while y <= bx.max_y {
+            let x: i32 = bx.min_x
+            while x <= bx.max_x {
+                let wp: BlockPos = bpos(x, y, z)
+                let rel: BlockPos = bpos_sub(wp, copy_start)
+                if pos_is_loaded(dim, wp) {
+                    let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+                    if !cat.is_air(sid) && !cat.is_render_block(sid) && is_valid_block_state(mut cat, sid) {
+                        out.push(StatePos { state: cat.clean_state_name(sid), pos: rel })
+                    } else {
+                        out.push(StatePos { state: STATE_AIR, pos: rel })
+                    }
+                } else {
+                    out.push(StatePos { state: STATE_AIR, pos: rel })
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    .Ok(move out)
+}
+
+/// Rotates a relative coordinate 90 degrees clockwise around Y: `(x, y, z) -> (-z, y, x)`.
+@budget(max_heap_allocs: 0)
+pub fn rotate_pos_cw90(p: BlockPos) -> BlockPos {
+    bpos(sat_sub_i32(0i32, p.z), p.y, p.x)
+}
+
+/// Rotates a `StatePos` list and its associated `TagPos` list 90 degrees clockwise around Y
+/// into fresh vectors (avoiding upstream's in-place `HashMap` collision overwrite bug).
+pub fn rotate_structure_cw90(list: [StatePos], tags: [TagPos]) -> (Vec<StatePos>, Vec<TagPos>) {
+    let out_s: Vec<StatePos> = Vec.with_capacity<StatePos>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        out_s.push(StatePos {
+            state: rotate_state_name_cw90(list[i].state),
+            pos: rotate_pos_cw90(list[i].pos),
+        })
+        i += 1u64
+    }
+    let out_t: Vec<TagPos> = Vec.with_capacity<TagPos>(tags.len())
+    let j: u64 = 0u64
+    while j < tags.len() {
+        let cloned: TagPos = tag_pos_clone(tags[j])
+        cloned.pos = rotate_pos_cw90(cloned.pos)
+        out_t.push(move cloned)
+        j += 1u64
+    }
+    (move out_s, move out_t)
+}

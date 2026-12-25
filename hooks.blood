@@ -1,0 +1,850 @@
+namespace buildinggadgets2
+
+// Marrow lifecycle, interaction, block, networking, command, screen-lifecycle,
+// PortBus, tooltip, HUD, and 3D render hook entrypoints. All mutable state
+// resides on the heap inside `std.Box<LiveState>` via `marrow.StateLease`.
+
+/// `EventContext.flags` bit 0: sneaking.
+priv const HK_EV_SNEAKING: u32 = 1u32 << 0u32
+/// `EventContext.flags` bit 1: offhand.
+priv const HK_EV_OFFHAND: u32 = 1u32 << 1u32
+/// `EventContext.flags` bit 2: creative mode.
+priv const HK_EV_CREATIVE: u32 = 1u32 << 2u32
+
+/// GLFW Escape key code.
+priv const KEY_ESCAPE: u32 = 256u32
+/// GLFW `E` key code (closes non-text-focused container/modal screens).
+priv const KEY_E: u32 = 69u32
+
+/// Minimum ticks `settings_menu` (`G`) must stay held to behave as hold-to-close (shorter = tap-to-toggle).
+priv const HOLD_CLOSE_MIN_TICKS: u32 = 6u32
+
+/// Root heap-allocated mod state.
+pub struct LiveState {
+    /// Client-only session state.
+    pub client: ClientState
+    /// Server-only authoritative state.
+    pub server: ServerState
+    /// Shared read-only-semantics block-state lookup cache.
+    pub catalog: BlockCatalog
+}
+
+/// Allocates a fresh boxed `LiveState`.
+pub fn new_live_state_box() -> std.Box<LiveState> {
+    std.Box.new<LiveState>(LiveState {
+        client: ClientState.new(),
+        server: ServerState.new(),
+        catalog: BlockCatalog.new(),
+    })
+}
+
+/// One-time mod initialization hook.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let cfg: Bg2Config = load_config()
+    sl[0u64].server.cfg = cfg
+    sl[0u64].client.cfg = cfg
+    sl[0u64].server.rng_seed = marrow.Core.rng_seed() ^ marrow.Core.wall_time_ns()
+    marrow.state_release<std.Box<LiveState>>(move lease)
+    marrow.Core.log(.Info, "Building Gadgets 2 (unofficial Marrow port) initialized.")
+}
+
+/// One-time mod shutdown hook.
+pub fn on_shutdown() needs { marrow.Core } {
+    if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        sl[0u64].client.reset_session()
+        sl[0u64].catalog.clear()
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+    marrow.state_drop<std.Box<LiveState>>()
+}
+
+/// Config reload hook.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let cfg: Bg2Config = load_config()
+    sl[0u64].server.cfg = cfg
+    sl[0u64].client.cfg = cfg
+    sl[0u64].catalog.clear()
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// World load hook: clears transient client/UI state (no ghost screens) and loads `BG2W` v1 data.
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].client.reset_session()
+    sl[0u64].catalog.clear()
+    let cfg: Bg2Config = load_config()
+    sl[0u64].server = ServerState.new()
+    sl[0u64].server.cfg = cfg
+    sl[0u64].client.cfg = cfg
+    sl[0u64].server.rng_seed = marrow.Core.rng_seed() ^ marrow.Core.wall_time_ns()
+
+    let key: u64 = world_save_key()
+    let probe: [u8; 0] = []
+    let n: i64 = marrow.Save.load_blob(key, mut probe)
+    if n > 0i64 && n.to_u64() <= MAX_WORLD_SAVE_BYTES {
+        let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+        let n2: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+        if n2 == n {
+            match decode_world_data(buf.view_of()) {
+                .Some(wd) => {
+                    sl[0u64].server.world = move wd
+                    sl[0u64].server.ports_need_sync = true
+                },
+                .None => {
+                    marrow.Core.log(.Warn, "buildinggadgets2: corrupt world_data_v1 blob ignored (failed checksum/bounds).")
+                },
+            }
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// World save hook: writes checksummed `BG2W` v1 blob when dirty.
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].server.world.dirty {
+        if encode_world_data(sl[0u64].server.world) is .Some(blob) {
+            if marrow.Save.save_blob(world_save_key(), blob.view_of()) {
+                sl[0u64].server.world.dirty = false
+            }
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Player join hook: syncs authoritative `Bg2Config` and active `RenderBlock` animations.
+pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let _ = send_s2c(ev.player_id, .ConfigSync { cfg: sl[0u64].server.cfg })
+    let keys: [DimPos] = sl[0u64].server.world.render_blocks.keys_view()
+    if !keys.is_empty() {
+        let batch: Vec<RenderBlockDelta> = Vec.new<RenderBlockDelta>()
+        let i: u64 = 0u64
+        while i < keys.len() && batch.len() < 256u64 {
+            let dp: DimPos = keys[i]
+            let rb_opt: Option<(str, u8, RenderType, bool)> = match sl[0u64].server.world.render_blocks.get_view(dp) {
+                .Some(rb) => .Some((rb.render_state.clone(), rb.draw_size, rb.render_type, rb.shrinking)),
+                .None => .None,
+            }
+            if rb_opt is .Some((rs, ds, rt, sh)) {
+                let sid: u32 = sl[0u64].catalog.state_id(rs) ?? 0u32
+                batch.push(RenderBlockDelta {
+                    pos: dp, removed: false, draw_size: ds,
+                    render_type: rt, shrinking: sh, state_id: sid,
+                })
+            }
+            i += 1u64
+        }
+        if !batch.is_empty() {
+            let _ = send_s2c(ev.player_id, .RenderBlockBatch { deltas: move batch })
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Player leave hook: returns any carried Template Manager cursor stack and clears session maps.
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    close_tm_for_player(mut sl[0u64].server, ev.player_id)
+    let _ = sl[0u64].server.rate.remove(ev.player_id)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Server tick hook: advances queued `BuildJob`s and `RenderBlock` animations.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let was_dirty: bool = sl[0u64].server.world.dirty
+    hk_server_tick(mut sl[0u64])
+    if sl[0u64].server.world.dirty && !was_dirty {
+        marrow.Save.mark_dirty()
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Block place hook: registers `TemplateManager` inventory and dynamic `PortBus` item endpoint.
+pub fn on_block_place() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.block_hash != bg2_hash(BLK_TEMPLATE_MANAGER) { return }
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let dp: DimPos = dpos(ev.dim, ev.x, ev.y, ev.z)
+    if !sl[0u64].server.world.template_managers.contains(dp) {
+        sl[0u64].server.world.template_managers.insert(dp, TemplateManagerState.new())
+        sl[0u64].server.world.dirty = true
+        marrow.Save.mark_dirty()
+    }
+    set_tm_port(dp, true)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Block break hook: drops `TemplateManager` slots, and cleans up/refunds broken `RenderBlock`s.
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let is_tm: bool = ev.block_hash == bg2_hash(BLK_TEMPLATE_MANAGER)
+    let is_rb: bool = ev.block_hash == bg2_hash(BLK_RENDER_BLOCK)
+    if !is_tm && !is_rb { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let dp: DimPos = dpos(ev.dim, ev.x, ev.y, ev.z)
+    if is_tm {
+        break_template_manager(mut sl[0u64].server, dp)
+        marrow.Save.mark_dirty()
+    } else if is_rb {
+        if sl[0u64].server.world.render_blocks.remove(dp) is .Some(rb) {
+            sl[0u64].server.rb_deltas.push(RenderBlockDelta {
+                pos: dp, removed: true, draw_size: 0u8, render_type: .Grow, shrinking: false, state_id: 0u32,
+            })
+            let creative: bool = (ev.flags & HK_EV_CREATIVE) != 0u32
+            if rb.drop_on_break && !creative && !is_air_name(rb.target_state) {
+                if sl[0u64].catalog.state_id(rb.target_state) is .Some(tid) {
+                    let ih: u64 = sl[0u64].catalog.item_for_state(tid)
+                    let cnt: u32 = item_count_for_state_name(rb.target_state)
+                    let c: marrow.Vec3d = marrow.Vec3d { x: dp.x.to_f64() + 0.5f64, y: dp.y.to_f64() + 0.5f64, z: dp.z.to_f64() + 0.5f64 }
+                    drop_stack_at(dp.dim, c, ih, 0u32, cnt, 10i32)
+                }
+            }
+            sl[0u64].server.world.dirty = true
+            marrow.Save.mark_dirty()
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Block interact hook: opens the `TemplateManager` screen on non-sneaking right-click.
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.block_hash != bg2_hash(BLK_TEMPLATE_MANAGER) || ev.player_id == 0u32 { return false }
+    let sneaking: bool = (ev.flags & HK_EV_SNEAKING) != 0u32
+    if sneaking && ev.item_hash != 0u64 { return false }
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return false }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let dp: DimPos = dpos(ev.dim, ev.x, ev.y, ev.z)
+    // Auto-register if placed via `/setblock`.
+    if !sl[0u64].server.world.template_managers.contains(dp) {
+        sl[0u64].server.world.template_managers.insert(dp, TemplateManagerState.new())
+        sl[0u64].server.world.dirty = true
+        set_tm_port(dp, true)
+        marrow.Save.mark_dirty()
+    }
+    close_tm_for_player(mut sl[0u64].server, ev.player_id)
+    sl[0u64].server.open_tm.insert(ev.player_id, dp)
+    send_tm_snapshot(mut sl[0u64].server, ev.player_id, dp, true)
+    marrow.Core.cancel_event()
+    marrow.state_release<std.Box<LiveState>>(move lease)
+    true
+}
+
+/// Item action hook: strictly guards plain `use()`/`useOn()` against all non-use sub-event flags.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let ignore_mask: u32 = marrow.EV_FLAG_ENTITY_INTERACT
+        | marrow.EV_FLAG_ITEM_FINISH_USE
+        | marrow.EV_FLAG_ITEM_USE_TICK
+        | marrow.EV_FLAG_ITEM_RELEASE_USE
+        | marrow.EV_FLAG_ITEM_STACK_ON_ME
+        | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+        | marrow.EV_FLAG_ITEM_CRAFTED
+        | marrow.EV_FLAG_USE_FIRST
+    if (ev.flags & ignore_mask) != 0u32 { return }
+    if ev.player_id == 0u32 { return }
+
+    let kind_opt: Option<GadgetKind> = gadget_kind_of(ev.item_hash)
+    let is_tmpl: bool = is_template_hash(ev.item_hash)
+    if kind_opt.is_none() && !is_tmpl { return }
+
+    let is_offhand: bool = (ev.flags & HK_EV_OFFHAND) != 0u32 || ev.hand == 1u8
+    let slot: u16 = if is_offhand {
+        SLOT_OFFHAND
+    } else {
+        let sel: u32 = marrow.WorldRead.player_selected_slot(ev.player_id.to_u64())
+        if sel > marrow.PLAYER_MAX_HOTBAR_SLOT { return }
+        sel.to_u16()
+    }
+    let stack: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+    if marrow.stack_handle_is_empty(stack) || stack.key.bits != ev.item_hash { return }
+    let sneaking: bool = (ev.flags & HK_EV_SNEAKING) != 0u32
+    let creative_hint: bool = (ev.flags & HK_EV_CREATIVE) != 0u32
+
+    if is_tmpl {
+        if sneaking {
+            let _ = send_s2c(ev.player_id, .OpenScreen { screen_id: SCREEN_ID_MATERIALS, slot })
+        }
+        return
+    }
+    let .Some(kind) = kind_opt else { return }
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let pctx: PlayerModeCtx = read_player_mode_ctx(ev.player_id, true, creative_hint)
+    hk_gadget_use(mut sl[0u64], pctx, slot, kind, stack, sneaking)
+    if sl[0u64].server.world.dirty { marrow.Save.mark_dirty() }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Dynamic `PortBus` item capability handler for `TemplateManager` (hoppers, pipes, drawers, etc.).
+pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(req) = marrow.WorldWrite.port_io_request() else { return }
+    if req.domain != marrow.PORT_DOMAIN_ITEM {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let dp: DimPos = dpos(req.dim, req.x, req.y, req.z)
+    let .Some(tm) = sl[0u64].server.world.template_managers.remove(dp) else {
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+    let _ = saved_stack_to_live(mut tm.slot0)
+    let _ = saved_stack_to_live(mut tm.slot1)
+
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let views: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        let max_n: u32 = if req.amount <= 0i64 { 2u32 } else if req.amount > 2i64 { 2u32 } else { req.amount.to_u32() }
+        let idx: u32 = req.slot_start
+        while idx < 2u32 && views.len().to_u32() < max_n {
+            let s: SavedStack = if idx == 0u32 { tm.slot0.clone_stack() } else { tm.slot1.clone_stack() }
+            views.push(marrow.PortSlotView {
+                resource_hash: if s.is_empty() { 0u64 } else { s.item_hash },
+                amount: if s.is_empty() { 0i64 } else { s.count.to_i64() },
+                capacity: 1i64,
+                meta_id: if s.is_empty() { 0u32 } else { s.meta_id },
+                flags: marrow.PORT_FLAG_FILTERED,
+            })
+            idx += 1u32
+        }
+        sl[0u64].server.world.template_managers.insert(dp, move tm)
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        let _ = marrow.port_io_reply_slots(2u32, views.view_of())
+        return
+    }
+
+    let moved: i64 = 0i64
+    if req.op == marrow.PORT_IO_OP_INSERT && req.amount > 0i64 && req.meta_id != marrow.META_ID_INVALID {
+        let target: Option<u8> = if (req.slot_start == 0u32 || req.slot_start == marrow.PORT_IO_SLOT_ANY)
+            && tm.slot0.is_empty() && tm_slot_accepts(0u8, req.resource_hash) {
+            .Some(0u8)
+        } else if (req.slot_start == 1u32 || req.slot_start == marrow.PORT_IO_SLOT_ANY)
+            && tm.slot1.is_empty() && tm_slot_accepts(1u8, req.resource_hash) {
+            .Some(1u8)
+        } else {
+            .None
+        }
+        if target is .Some(ts) {
+            if req.simulate {
+                moved = 1i64
+            } else {
+                let sh: marrow.StackHandle = marrow.StackHandle {
+                    key: resource.key_from_bits(req.resource_hash),
+                    amount: 1i64,
+                    aux_val: req.meta_id.to_u64(),
+                }
+                if saved_stack_from_live(sh) is .Some(ss) {
+                    if ts == 0u8 { tm.slot0 = move ss } else { tm.slot1 = move ss }
+                    sl[0u64].server.world.dirty = true
+                    marrow.Save.mark_dirty()
+                    moved = 1i64
+                }
+            }
+        }
+    } else if req.op == marrow.PORT_IO_OP_EXTRACT && req.amount > 0i64 {
+        let pick: Option<u8> = if (req.slot_start == 0u32 || req.slot_start == marrow.PORT_IO_SLOT_ANY)
+            && !tm.slot0.is_empty()
+            && (req.resource_hash == 0u64 || (tm.slot0.item_hash == req.resource_hash && tm.slot0.meta_id == req.meta_id)) {
+            .Some(0u8)
+        } else if (req.slot_start == 1u32 || req.slot_start == marrow.PORT_IO_SLOT_ANY)
+            && !tm.slot1.is_empty()
+            && (req.resource_hash == 0u64 || (tm.slot1.item_hash == req.resource_hash && tm.slot1.meta_id == req.meta_id)) {
+            .Some(1u8)
+        } else {
+            .None
+        }
+        if pick is .Some(ps) {
+            moved = 1i64
+            if !req.simulate {
+                if ps == 0u8 { tm.slot0 = SavedStack.empty() } else { tm.slot1 = SavedStack.empty() }
+                sl[0u64].server.world.dirty = true
+                marrow.Save.mark_dirty()
+            }
+        }
+    }
+    sl[0u64].server.world.template_managers.insert(dp, move tm)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+    let _ = marrow.port_io_reply_amount(moved)
+}
+
+/// Server command hook for `/buildinggadgets2 redprints {list|remove|give}`.
+pub fn on_command_exec() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let cmd: marrow.CommandEvent = marrow.current_command_event()
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return false }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let handled: bool = handle_bg2_command(mut sl[0u64].server, cmd)
+    if handled {
+        marrow.Core.cancel_event()
+        if sl[0u64].server.world.dirty { marrow.Save.mark_dirty() }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+    handled
+}
+
+/// Server C2S network hook: rate-limits, decodes, validates, and dispatches all BG2 packets.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let buf: Vec<u8> = Vec.filled<u8>(NET_BUF_BYTES, 0u8)
+    let ch: u64 = net_channel_c2s()
+    let tick: u64 = marrow.Core.tick()
+    let iter: u32 = 0u32
+    while iter < 64u32 {
+        let .Some((sender_id, len)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else { break }
+        iter += 1u32
+        if sender_id == 0u32 || len.to_u64() > NET_BUF_BYTES { continue }
+        let rb: RateBucket = sl[0u64].server.rate.lookup(sender_id) ?? RateBucket { window_tick: tick, count: 0u32 }
+        if !rate_allow(mut rb, tick) {
+            sl[0u64].server.rate.insert(sender_id, rb)
+            continue
+        }
+        sl[0u64].server.rate.insert(sender_id, rb)
+        if decode_c2s(buf[0u64..len.to_u64()]) is .Some(pkt) {
+            hk_dispatch_c2s(mut sl[0u64], sender_id, move pkt)
+        }
+    }
+    if sl[0u64].server.world.dirty { marrow.Save.mark_dirty() }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Dispatches one validated `C2sPacket` from `player_id` (also called directly by `SimHost` tests).
+pub fn dispatch_c2s(
+    mut srv: ServerState,
+    mut cat: BlockCatalog,
+    player_id: u32,
+    move pkt: C2sPacket,
+) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    match pkt {
+        .RequestCopyData { gadget_uuid, copy_uuid } => {
+            if srv.world.gadget_working(gadget_uuid) { return }
+            match srv.world.copy_map.get_view(gadget_uuid) {
+                .Some(list) => { let _ = send_copy_data_to_player(player_id, gadget_uuid, copy_uuid, list.view_of()) },
+                .None => {
+                    let empty: [StatePos; 0] = []
+                    let _ = send_copy_data_to_player(player_id, gadget_uuid, copy_uuid, empty)
+                },
+            }
+        },
+        .UpdateTemplateManager { pos, mode, name } => {
+            handle_tm_update(mut srv, player_id, pos, mode, name)
+        },
+        .TmSlotClick { pos, slot, action } => {
+            handle_tm_slot_click(mut srv, player_id, pos, slot, action)
+        },
+        .TmClose { pos } => {
+            if srv.open_tm.lookup(player_id) == .Some(pos) {
+                close_tm_for_player(mut srv, player_id)
+            }
+        },
+        .SendPasteChunk { pos, copy_uuid, chunk_idx, chunk_total, name, data } => {
+            if !tm_still_valid(srv, player_id, pos) { return }
+            let asm: ChunkAssembler = srv.paste_rx.remove(player_id) ?? ChunkAssembler.new()
+            let done: Option<(str, Vec<u8>)> = asm.feed(copy_uuid, copy_uuid, chunk_idx, chunk_total, name, data.view_of())
+            srv.paste_rx.insert(player_id, move asm)
+            if done is .Some((nm, full)) {
+                handle_tm_paste_bytes(mut srv, mut cat, player_id, pos, nm, full.view_of())
+            }
+        },
+        .SetConfig { cfg } => {
+            // Require op level >= 2 on multiplayer (singleplayer owners have perm >= 2 or only 1 player).
+            let perm: u8 = marrow.WorldRead.player_perm_level(player_id)
+            if perm < 2u8 { return }
+            let c: Bg2Config = cfg.clamped()
+            srv.cfg = c
+            save_config(c)
+            let pbuf: [u32; 128] = [0u32; 128]
+            let pn: u32 = marrow.WorldRead.player_list(mut pbuf)
+            let lim: u64 = if pn.to_u64() > 128u64 { 128u64 } else { pn.to_u64() }
+            let i: u64 = 0u64
+            while i < lim {
+                let _ = send_s2c(pbuf[i], .ConfigSync { cfg: c })
+                i += 1u64
+            }
+        },
+        _ => {
+            let .Some((slot, kind, stack)) = find_held_gadget(player_id) else { return }
+            let pctx: PlayerModeCtx = read_player_mode_ctx(player_id, true, false)
+            let max_e: i32 = srv.cfg.energy_max(kind)
+            match pkt {
+                .Anchor => handle_anchor(mut srv, mut cat, pctx, slot, kind, stack),
+                .Undo => handle_undo(mut srv, pctx, slot, kind, stack),
+                .Cut => {
+                    if kind == .CutPaste {
+                        let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                        cut_and_store(mut srv, pctx, slot, stack, mut gd)
+                    }
+                },
+                .Rotate => handle_rotate(mut srv, player_id, slot, kind, stack),
+                .ModeSwitch { mode, rotate } => {
+                    let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                    if rotate {
+                        let nm: ModeId = next_mode_for(kind, gd.effective_mode(kind))
+                        gd.set_mode(kind, nm)
+                    } else if mode_allowed_for(kind, mode) {
+                        gd.set_mode(kind, mode)
+                    } else {
+                        return
+                    }
+                    let _ = save_gadget_to_slot(player_id, slot, stack, gd, true, max_e)
+                },
+                .RangeChange { range } => {
+                    if kind != .Building && kind != .Exchanging { return }
+                    let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                    gd.range = clamp_i32(range, MIN_GADGET_RANGE, MAX_GADGET_RANGE)
+                    let _ = save_gadget_to_slot(player_id, slot, stack, gd, true, max_e)
+                    let args: [str; 1] = ["${gd.range}"]
+                    send_actionbar_tr(player_id, "buildinggadgets2.messages.range_set", args)
+                },
+                .RenderChange { render_type } => {
+                    let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                    gd.render_type = render_type
+                    let _ = save_gadget_to_slot(player_id, slot, stack, gd, true, max_e)
+                    let args: [str; 1] = [render_type_fallback(render_type)]
+                    send_actionbar_tr(player_id, "buildinggadgets2.messages.render_set", args)
+                },
+                .ToggleSetting { setting } => {
+                    let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                    let _ = gd.flip_toggle(kind, setting)
+                    let _ = save_gadget_to_slot(player_id, slot, stack, gd, true, max_e)
+                },
+                .CopyCoords { start, end } => {
+                    if kind != .CopyPaste && kind != .CutPaste { return }
+                    let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                    gd.copy_start = start
+                    gd.copy_end = end
+                    if kind == .CopyPaste {
+                        copy_and_store(mut srv, mut cat, player_id, pctx.dim, mut gd)
+                    }
+                    let _ = save_gadget_to_slot(player_id, slot, stack, gd, true, max_e)
+                },
+                .RelativePaste { offset } => {
+                    if kind != .CopyPaste && kind != .CutPaste { return }
+                    let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                    gd.relative_paste = offset
+                    let _ = save_gadget_to_slot(player_id, slot, stack, gd, true, max_e)
+                    let args: [str; 1] = [bpos_short_str(offset)]
+                    send_actionbar_tr(player_id, "buildinggadgets2.messages.relativepaste", args)
+                },
+                .DestructionRanges { left, right, up, down, depth } => {
+                    if kind != .Destruction { return }
+                    let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                    gd.left = left
+                    gd.right = right
+                    gd.up = up
+                    gd.down = down
+                    gd.depth = depth
+                    let _ = save_gadget_to_slot(player_id, slot, stack, gd, true, max_e)
+                },
+                _ => {},
+            }
+        },
+    }
+}
+
+/// Client S2C network hook.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.WorldRead } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let buf: Vec<u8> = Vec.filled<u8>(NET_BUF_BYTES, 0u8)
+    let ch: u64 = net_channel_s2c()
+    let iter: u32 = 0u32
+    while iter < 64u32 {
+        let .Some((_src, len)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else { break }
+        iter += 1u32
+        if len.to_u64() > NET_BUF_BYTES { continue }
+        if decode_s2c(buf[0u64..len.to_u64()]) is .Some(pkt) {
+            match pkt {
+                .CopyDataChunk { gadget_uuid, copy_uuid, chunk_idx, chunk_total, data } => {
+                    if sl[0u64].client.copy_rx.feed(gadget_uuid, copy_uuid, chunk_idx, chunk_total, "", data.view_of()) is .Some((_nm, full)) {
+                        if decode_packed_wire(full.view_of()) is .Some(list) {
+                            if sl[0u64].client.copy_cache.len() >= 64u64 {
+                                sl[0u64].client.copy_cache = Map.new<Uuid128, CopyCacheEntry>()
+                            }
+                            sl[0u64].client.copy_cache.insert(gadget_uuid, CopyCacheEntry { rev: copy_uuid, blocks: move list })
+                        }
+                    }
+                },
+                .OpenScreen { screen_id, slot } => {
+                    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, slot)
+                    let gd: GadgetData = if marrow.stack_handle_is_empty(sh) { GadgetData.default() } else { read_gadget_live(stack_meta_id(sh)) }
+                    let _ = open_bg2_screen(mut sl[0u64].client, screen_id, false, slot, gd)
+                },
+                .TmState { snap } => {
+                    let open_now: bool = snap.open_now
+                    let nm: str = snap.template_name.clone()
+                    sl[0u64].client.tm_snap = move snap
+                    if open_now || !nm.is_empty() {
+                        sl[0u64].client.tm_name_text = nm
+                    }
+                    if open_now {
+                        sl[0u64].client.tm_status = ""
+                        sl[0u64].client.tm_drag_mode = 0u8
+                        sl[0u64].client.mat_scroll = 0.0f32
+                        if marrow.Ui.open_local_screen(SCREEN_ID_TEMPLATE_MANAGER) {
+                            sl[0u64].client.active_screen = SCREEN_ID_TEMPLATE_MANAGER
+                            sl[0u64].client.opened_by_key = false
+                        }
+                    }
+                },
+                .RenderBlockBatch { deltas } => {
+                    let i: u64 = 0u64
+                    while i < deltas.len() {
+                        let d: RenderBlockDelta = deltas[i]
+                        if d.removed {
+                            let _ = sl[0u64].client.render_blocks.remove(d.pos)
+                        } else {
+                            sl[0u64].client.render_blocks.insert(d.pos, ClientRenderBlock {
+                                draw_size: d.draw_size,
+                                render_type: d.render_type,
+                                shrinking: d.shrinking,
+                                state_id: d.state_id,
+                            })
+                        }
+                        i += 1u64
+                    }
+                },
+                .ConfigSync { cfg } => {
+                    sl[0u64].client.cfg = cfg
+                },
+            }
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client screen-lifecycle hook: opens the BG2 Config screen on `SCREEN_EVENT_OPEN_CONFIG` (Mod Menu).
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG { return }
+    let target: str = marrow.Core.command_text()
+    let is_self: bool = target.is_empty() || target == MOD_ID || ev.target_mod_hash == id_hash_str(MOD_ID)
+    if !is_self { return }
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let _ = open_bg2_screen(mut sl[0u64].client, SCREEN_ID_CONFIG, false, 0u16, GadgetData.default())
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client tick hook: polls keybinds (`G`, `U`, `H`, `R`), advances client `RenderBlock` timers,
+/// handles hold-vs-tap `G`, syncs host screen close, and sends deferred `RequestCopyData`.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.WorldRead, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].client.tick += 1u64
+
+    // Advance client-side RenderBlock animation counters.
+    if !sl[0u64].client.render_blocks.is_empty() {
+        let kv: [DimPos] = sl[0u64].client.render_blocks.keys_view()
+        let keys: Vec<DimPos> = Vec.with_capacity<DimPos>(kv.len())
+        let i: u64 = 0u64
+        while i < kv.len() { keys.push(kv[i]); i += 1u64 }
+        let j: u64 = 0u64
+        while j < keys.len() {
+            let dp: DimPos = keys[j]
+            if sl[0u64].client.render_blocks.lookup(dp) is .Some(rb_in) {
+                let rb: ClientRenderBlock = rb_in
+                let mt: u8 = render_type_max_ticks(rb.render_type)
+                if rb.shrinking {
+                    if rb.draw_size > 0u8 { rb.draw_size -= 1u8 }
+                } else {
+                    if rb.draw_size < mt { rb.draw_size += 1u8 }
+                }
+                sl[0u64].client.render_blocks.insert(dp, rb)
+            }
+            j += 1u64
+        }
+    }
+
+    // Flush deferred copy-data request from render hook.
+    if sl[0u64].client.pending_copy_req is .Some((gu, cu)) {
+        sl[0u64].client.pending_copy_req = .None
+        if !(sl[0u64].client.last_req_key == gu && sl[0u64].client.last_req_rev == cu
+            && sl[0u64].client.tick < sl[0u64].client.last_req_tick + 20u64) {
+            sl[0u64].client.last_req_key = gu
+            sl[0u64].client.last_req_rev = cu
+            sl[0u64].client.last_req_tick = sl[0u64].client.tick
+            let _ = send_c2s(.RequestCopyData { gadget_uuid: gu, copy_uuid: cu })
+        }
+    }
+
+    // Sync if the host closed our MarrowScreen externally (e.g. Esc).
+    let gui_open: bool = marrow.Ui.gui_screen_open()
+    if sl[0u64].client.active_screen != 0u16 && !gui_open {
+        if sl[0u64].client.active_screen == SCREEN_ID_TEMPLATE_MANAGER {
+            let _ = send_c2s(.TmClose { pos: sl[0u64].client.tm_snap.pos })
+        }
+        sl[0u64].client.active_screen = 0u16
+        sl[0u64].client.opened_by_key = false
+        sl[0u64].client.tm_drag_mode = 0u8
+        sl[0u64].client.text_focused = false
+    }
+
+    let kb_menu: u64 = keybind_hash(KB_SETTINGS_MENU)
+    let kb_undo: u64 = keybind_hash(KB_UNDO)
+    let kb_anchor: u64 = keybind_hash(KB_ANCHOR)
+    let kb_range: u64 = keybind_hash(KB_RANGE)
+
+    // Hold-vs-tap handling for `settings_menu` (`G`).
+    if sl[0u64].client.active_screen == SCREEN_ID_RADIAL || sl[0u64].client.active_screen == SCREEN_ID_DESTRUCTION {
+        if sl[0u64].client.opened_by_key && !sl[0u64].client.key_released_once {
+            let down: bool = marrow.Input.keybind_down(kb_menu) || marrow.Input.key_down(KEY_DEFAULT_SETTINGS.to_u32())
+            if down {
+                sl[0u64].client.key_hold_ticks += 1u32
+            } else if sl[0u64].client.key_hold_ticks >= HOLD_CLOSE_MIN_TICKS {
+                close_active_screen(mut sl[0u64].client)
+            } else {
+                sl[0u64].client.key_released_once = true
+            }
+        }
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        return
+    }
+
+    // In-game keybinds (only when no screen is open and holding a gadget).
+    if !gui_open {
+        if find_held_gadget(marrow.LOCAL_PLAYER_ID) is .Some((slot, kind, stack)) {
+            if marrow.Input.keybind_just_pressed(kb_menu) {
+                let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                let sid: u16 = if kind == .Destruction { SCREEN_ID_DESTRUCTION } else { SCREEN_ID_RADIAL }
+                let _ = open_bg2_screen(mut sl[0u64].client, sid, true, slot, gd)
+            } else if marrow.Input.keybind_just_pressed(kb_undo) {
+                let _ = send_c2s(.Undo)
+            } else if marrow.Input.keybind_just_pressed(kb_anchor) {
+                let _ = send_c2s(.Anchor)
+            } else if marrow.Input.keybind_just_pressed(kb_range) {
+                if kind == .Building || kind == .Exchanging {
+                    let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
+                    let nr: i32 = if gd.range + 1i32 > MAX_GADGET_RANGE { MIN_GADGET_RANGE } else { gd.range + 1i32 }
+                    let _ = send_c2s(.RangeChange { range: nr })
+                }
+            }
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client input hook: handles `Esc` / `E` / tap-`G` closing of open BG2 screens.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let scr: u16 = sl[0u64].client.active_screen
+    if scr != 0u16 {
+        if marrow.Input.key_just_pressed(KEY_ESCAPE) {
+            close_active_screen(mut sl[0u64].client)
+            marrow.Core.cancel_event()
+        } else if !sl[0u64].client.text_focused && marrow.Input.key_just_pressed(KEY_E) {
+            close_active_screen(mut sl[0u64].client)
+            marrow.Core.cancel_event()
+        } else if (scr == SCREEN_ID_RADIAL || scr == SCREEN_ID_DESTRUCTION)
+            && sl[0u64].client.key_released_once
+            && marrow.Input.keybind_just_pressed(keybind_hash(KB_SETTINGS_MENU)) {
+            close_active_screen(mut sl[0u64].client)
+            marrow.Core.cancel_event()
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client item-tooltip hook for all 5 gadgets, `Template`, and `Redprint`.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES { return }
+    if (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32 { return }
+    if gadget_kind_of(ctx.item_hash).is_none() && !is_template_hash(ctx.item_hash) && !is_redprint_hash(ctx.item_hash) {
+        return
+    }
+    let shift_down: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
+    let lines: Vec<(str, u32)> = match marrow.state_try_claim<std.Box<LiveState>>() {
+        .Ready { lease } => {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            let cfg: Bg2Config = sl[0u64].client.cfg
+            let ls: Vec<(str, u32)> = build_bg2_tooltip_lines(mut sl[0u64].catalog, ctx.item_hash, ctx.meta_id, cfg, shift_down)
+            marrow.state_release<std.Box<LiveState>>(move lease)
+            ls
+        },
+        _ => {
+            let tmp_cat: BlockCatalog = BlockCatalog.new()
+            build_bg2_tooltip_lines(mut tmp_cat, ctx.item_hash, ctx.meta_id, Bg2Config.default(), shift_down)
+        },
+    }
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let (txt, col) = lines[i]
+        let _ = marrow.Ui.tooltip_add_line(txt, col, 0u8)
+        i += 1u64
+    }
+}
+
+/// Client 3D world-render hook.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Data } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_render_world(mut sl[0u64])
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client 2D HUD/screen hook.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_draw_hud(mut sl[0u64])
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+priv fn hk_server_tick(mut ls: LiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    server_tick_all(mut ls.server, mut ls.catalog)
+}
+
+priv fn hk_gadget_use(
+    mut ls: LiveState,
+    pctx: PlayerModeCtx,
+    slot: u16,
+    kind: GadgetKind,
+    stack: marrow.StackHandle,
+    sneaking: bool,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    handle_gadget_use(mut ls.server, mut ls.catalog, pctx, slot, kind, stack, sneaking)
+}
+
+priv fn hk_dispatch_c2s(
+    mut ls: LiveState,
+    sender_id: u32,
+    move pkt: C2sPacket,
+) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    dispatch_c2s(mut ls.server, mut ls.catalog, sender_id, move pkt)
+}
+
+priv fn hk_render_world(mut ls: LiveState) needs { marrow.Gpu, marrow.WorldRead, marrow.Data } {
+    let cfg: Bg2Config = ls.client.cfg
+    let req: Option<(Uuid128, Uuid128)> = ls.client.pending_copy_req
+    let rs: RenderScratch = std.mem.replace<RenderScratch>(mut ls.client.render_scratch, RenderScratch.new())
+    render_world_overlays(mut rs, mut ls.catalog, cfg, ls.client.copy_cache, ls.client.render_blocks, mut req)
+    ls.client.render_scratch = move rs
+    ls.client.pending_copy_req = req
+}
+
+priv fn hk_draw_hud(mut ls: LiveState) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+    draw_active_screen(mut ls.client, mut ls.catalog)
+}

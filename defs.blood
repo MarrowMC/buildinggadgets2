@@ -1,0 +1,1160 @@
+namespace buildinggadgets2
+
+// Declarative MCNT content definitions, identifiers, enums, and core value types
+// for the unofficial Marrow port of Building Gadgets 2 (v26.1.2.4).
+
+/// Canonical mod ID and Minecraft resource namespace.
+pub const MOD_ID: str = "buildinggadgets2"
+
+/// Creative tab registry path (`buildinggadgets2:buildinggadgets2`).
+pub const TAB_PATH: str = "buildinggadgets2"
+
+/// Creative tab title translation key.
+pub const TAB_TITLE_KEY: str = "itemGroup.buildinggadgets2"
+
+/// Block registry path for the transient animation block (`buildinggadgets2:render_block`).
+pub const BLK_RENDER_BLOCK: str = "render_block"
+
+/// Block and item registry path for the Template Manager (`buildinggadgets2:template_manager`).
+pub const BLK_TEMPLATE_MANAGER: str = "template_manager"
+
+/// Item registry path for the Building Gadget.
+pub const ITM_GADGET_BUILDING: str = "gadget_building"
+
+/// Item registry path for the Exchanging Gadget.
+pub const ITM_GADGET_EXCHANGING: str = "gadget_exchanging"
+
+/// Item registry path for the Copy Paste Gadget.
+pub const ITM_GADGET_COPY_PASTE: str = "gadget_copy_paste"
+
+/// Item registry path for the Cut Paste Gadget.
+pub const ITM_GADGET_CUT_PASTE: str = "gadget_cut_paste"
+
+/// Item registry path for the Destruction Gadget.
+pub const ITM_GADGET_DESTRUCTION: str = "gadget_destruction"
+
+/// Item registry path for the Template item.
+pub const ITM_TEMPLATE: str = "template"
+
+/// Item registry path for the Redprint item (Creative/admin-only).
+pub const ITM_REDPRINT: str = "redprint"
+
+/// Sound event registry path (`buildinggadgets2:beep`).
+pub const SND_BEEP: str = "beep"
+
+/// Full sound ID for the UI beep sound.
+pub const SND_BEEP_FULL: str = "buildinggadgets2:beep"
+
+/// Full sound ID for Template Manager / Redprint success.
+pub const SND_SUCCESS_FULL: str = "minecraft:block.enchantment_table.use"
+
+/// Full sound ID for Template Manager / Redprint failure.
+pub const SND_FAIL_FULL: str = "minecraft:block.sign.waxed_interact_fail"
+
+/// Keybind category identifier (localized via `key.category.buildinggadgets2.main`).
+pub const KEYBIND_CATEGORY: str = "buildinggadgets2:main"
+
+/// Keybind path for opening the gadget settings/mode menu (default `G` = 71).
+pub const KB_SETTINGS_MENU: str = "settings_menu"
+
+/// Keybind path for undoing the last gadget operation (default `U` = 85).
+pub const KB_UNDO: str = "undo"
+
+/// Keybind path for toggling the gadget anchor (default `H` = 72).
+pub const KB_ANCHOR: str = "anchor"
+
+/// Keybind path for cycling gadget range `1..=15` (default `R` = 82).
+pub const KB_RANGE: str = "range"
+
+/// Default GLFW key code for `settings_menu` (`G`).
+pub const KEY_DEFAULT_SETTINGS: u16 = 71u16
+
+/// Default GLFW key code for `undo` (`U`).
+pub const KEY_DEFAULT_UNDO: u16 = 85u16
+
+/// Default GLFW key code for `anchor` (`H`).
+pub const KEY_DEFAULT_ANCHOR: u16 = 72u16
+
+/// Default GLFW key code for `range` (`R`).
+pub const KEY_DEFAULT_RANGE: u16 = 82u16
+
+/// Block tag denying gadget selection, copy, exchange, cut, and destruction.
+pub const TAG_BG2_DENY: str = "buildinggadgets2:deny"
+
+/// Common block tag denying Cut & Paste relocation.
+pub const TAG_RELOCATION_NOT_SUPPORTED: str = "c:relocation_not_supported"
+
+/// Canonical `MCP1` component key storing serialized `GadgetData`.
+pub const COMP_KEY_GADGET_DATA: str = "buildinggadgets2:data"
+
+/// Local screen ID for the Mode & Settings menu.
+pub const SCREEN_ID_RADIAL: u16 = 0x4241u16
+
+/// Local screen ID for the Destruction Gadget configuration screen.
+pub const SCREEN_ID_DESTRUCTION: u16 = 0x4242u16
+
+/// Local screen ID for the Copy/Cut Adjust Selection screen.
+pub const SCREEN_ID_COPY: u16 = 0x4243u16
+
+/// Local screen ID for the Paste Adjust Placement screen.
+pub const SCREEN_ID_PASTE: u16 = 0x4244u16
+
+/// Local screen ID for the Material List screen.
+pub const SCREEN_ID_MATERIALS: u16 = 0x4245u16
+
+/// Local/server-opened screen ID for the Template Manager.
+pub const SCREEN_ID_TEMPLATE_MANAGER: u16 = 0x4246u16
+
+/// Local screen ID for the mod configuration screen (`OPEN_CONFIG`).
+pub const SCREEN_ID_CONFIG: u16 = 0x4247u16
+
+/// Player offhand slot index in Marrow's 42-slot inventory mirror.
+pub const SLOT_OFFHAND: u16 = 40u16
+
+/// Number of main + hotbar player inventory slots (`0..36`).
+pub const PLAYER_INV_SLOTS: u16 = 36u16
+
+/// Minimum gadget range.
+pub const MIN_GADGET_RANGE: i32 = 1i32
+
+/// Maximum gadget range (matches upstream `EventKeyInput` and radial slider).
+pub const MAX_GADGET_RANGE: i32 = 15i32
+
+/// Maximum per-direction Destruction Gadget slider value (`0..=16`).
+pub const MAX_DESTRUCTION_SLIDER: i32 = 16i32
+
+/// Maximum copy/cut axis span (`end - start`, matching upstream `maxAxis = 500`).
+pub const MAX_COPY_AXIS: i32 = 500i32
+
+/// Maximum copy/cut block volume (matching upstream `maxSize = 100000`).
+pub const MAX_COPY_BLOCKS: u64 = 100_000u64
+
+/// Maximum undo history entries retained per gadget (matching upstream `undoListSize = 10`).
+pub const MAX_UNDO_LIST: u64 = 10u64
+
+/// Maximum anchored relative positions stored on a Building/Exchanging gadget.
+pub const MAX_ANCHOR_LIST: u64 = 1024u64
+
+/// Maximum relative paste offset magnitude per axis.
+pub const MAX_RELATIVE_PASTE: i32 = 500i32
+
+/// Maximum template/redprint name length in UTF-8 bytes.
+pub const MAX_TEMPLATE_NAME_BYTES: u64 = 64u64
+
+/// Maximum interaction reach (squared blocks) for an open Template Manager (`8.0^2`).
+pub const TEMPLATE_MANAGER_REACH_SQ: f64 = 64.0f64
+
+/// Maximum `RenderBlock` tick duration for standard animations (`GROW..RISEUP`).
+pub const RENDER_BLOCK_MAX_TICKS: u8 = 20u8
+
+/// Maximum `RenderBlock` tick duration for `SNAP`.
+pub const RENDER_BLOCK_SNAP_TICKS: u8 = 40u8
+
+/// Canonical face index: Down (`-Y`).
+pub const DIR_DOWN: u8 = 0u8
+
+/// Canonical face index: Up (`+Y`).
+pub const DIR_UP: u8 = 1u8
+
+/// Canonical face index: North (`-Z`).
+pub const DIR_NORTH: u8 = 2u8
+
+/// Canonical face index: South (`+Z`).
+pub const DIR_SOUTH: u8 = 3u8
+
+/// Canonical face index: West (`-X`).
+pub const DIR_WEST: u8 = 4u8
+
+/// Canonical face index: East (`+X`).
+pub const DIR_EAST: u8 = 5u8
+
+/// Sentinel face index representing no direction.
+pub const DIR_NONE: u8 = 255u8
+
+/// Default energy capacity for Building Gadget (FE).
+pub const DEF_MAX_POWER_BUILDING: i32 = 500_000i32
+
+/// Default energy cost per block for Building Gadget (FE).
+pub const DEF_COST_BUILDING: i32 = 50i32
+
+/// Default energy capacity for Exchanging Gadget (FE).
+pub const DEF_MAX_POWER_EXCHANGING: i32 = 500_000i32
+
+/// Default energy cost per block for Exchanging Gadget (FE).
+pub const DEF_COST_EXCHANGING: i32 = 100i32
+
+/// Default energy capacity for Copy Paste Gadget (FE).
+pub const DEF_MAX_POWER_COPY_PASTE: i32 = 1_000_000i32
+
+/// Default energy cost per block for Copy Paste Gadget (FE).
+pub const DEF_COST_COPY_PASTE: i32 = 50i32
+
+/// Default energy capacity for Cut Paste Gadget (FE).
+pub const DEF_MAX_POWER_CUT_PASTE: i32 = 5_000_000i32
+
+/// Default energy cost per block for Cut Paste Gadget (FE).
+pub const DEF_COST_CUT_PASTE: i32 = 50i32
+
+/// Default energy capacity for Destruction Gadget (FE).
+pub const DEF_MAX_POWER_DESTRUCTION: i32 = 2_000_000i32
+
+/// Default energy cost per block for Destruction Gadget (FE).
+pub const DEF_COST_DESTRUCTION: i32 = 50i32
+
+/// Default raytrace range in blocks (`1..=64`).
+pub const DEF_RAYTRACE_RANGE: i32 = 32i32
+
+/// Integer 3D block coordinate.
+@derive(Copy, Eq, Hash)
+pub struct BlockPos {
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Sentinel unset `BlockPos` matching upstream `GadgetNBT.nullPos` (`-999, -999, -999`).
+pub const NULL_POS: BlockPos = BlockPos { x: -999i32, y: -999i32, z: -999i32 }
+
+/// Origin `BlockPos` (`0, 0, 0`).
+pub const ZERO_POS: BlockPos = BlockPos { x: 0i32, y: 0i32, z: 0i32 }
+
+/// Constructs a `BlockPos`.
+@budget(max_heap_allocs: 0)
+pub fn bpos(x: i32, y: i32, z: i32) -> BlockPos {
+    BlockPos { x, y, z }
+}
+
+/// Returns `true` when `p` equals `NULL_POS`.
+@budget(max_heap_allocs: 0)
+pub fn bpos_is_null(p: BlockPos) -> bool {
+    p.x == -999i32 && p.y == -999i32 && p.z == -999i32
+}
+
+/// Adds two `BlockPos` values with saturating `i32` arithmetic.
+@budget(max_heap_allocs: 0)
+pub fn bpos_add(a: BlockPos, b: BlockPos) -> BlockPos {
+    BlockPos {
+        x: sat_add_i32(a.x, b.x),
+        y: sat_add_i32(a.y, b.y),
+        z: sat_add_i32(a.z, b.z),
+    }
+}
+
+/// Subtracts `b` from `a` with saturating `i32` arithmetic.
+@budget(max_heap_allocs: 0)
+pub fn bpos_sub(a: BlockPos, b: BlockPos) -> BlockPos {
+    BlockPos {
+        x: sat_sub_i32(a.x, b.x),
+        y: sat_sub_i32(a.y, b.y),
+        z: sat_sub_i32(a.z, b.z),
+    }
+}
+
+/// Offsets `p` by `dist` blocks along canonical direction `dir` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn bpos_rel(p: BlockPos, dir: u8, dist: i32) -> BlockPos {
+    match dir {
+        0u8 => BlockPos { x: p.x, y: sat_sub_i32(p.y, dist), z: p.z },
+        1u8 => BlockPos { x: p.x, y: sat_add_i32(p.y, dist), z: p.z },
+        2u8 => BlockPos { x: p.x, y: p.y, z: sat_sub_i32(p.z, dist) },
+        3u8 => BlockPos { x: p.x, y: p.y, z: sat_add_i32(p.z, dist) },
+        4u8 => BlockPos { x: sat_sub_i32(p.x, dist), y: p.y, z: p.z },
+        5u8 => BlockPos { x: sat_add_i32(p.x, dist), y: p.y, z: p.z },
+        _ => p,
+    }
+}
+
+/// Formats `p` like Minecraft's `Vec3i.toShortString()` (`"x, y, z"`).
+pub fn bpos_short_str(p: BlockPos) -> str {
+    "${p.x}, ${p.y}, ${p.z}"
+}
+
+/// Saturating signed 32-bit addition.
+@budget(max_heap_allocs: 0)
+pub fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s: i64 = a.to_i64() + b.to_i64()
+    if s > 2_147_483_647i64 {
+        2_147_483_647i32
+    } else if s < -2_147_483_648i64 {
+        -2_147_483_648i32
+    } else {
+        s.to_i32()
+    }
+}
+
+/// Saturating signed 32-bit subtraction.
+@budget(max_heap_allocs: 0)
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s: i64 = a.to_i64() - b.to_i64()
+    if s > 2_147_483_647i64 {
+        2_147_483_647i32
+    } else if s < -2_147_483_648i64 {
+        -2_147_483_648i32
+    } else {
+        s.to_i32()
+    }
+}
+
+/// Returns the opposite canonical direction for `dir` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn dir_opposite(dir: u8) -> u8 {
+    match dir {
+        0u8 => DIR_UP,
+        1u8 => DIR_DOWN,
+        2u8 => DIR_SOUTH,
+        3u8 => DIR_NORTH,
+        4u8 => DIR_EAST,
+        5u8 => DIR_WEST,
+        _ => DIR_NONE,
+    }
+}
+
+/// Rotates a horizontal direction 90 degrees clockwise around `+Y` (looking down).
+@budget(max_heap_allocs: 0)
+pub fn dir_cw(dir: u8) -> u8 {
+    match dir {
+        2u8 => DIR_EAST,
+        5u8 => DIR_SOUTH,
+        3u8 => DIR_WEST,
+        4u8 => DIR_NORTH,
+        _ => dir,
+    }
+}
+
+/// Rotates a horizontal direction 90 degrees counter-clockwise around `+Y` (looking down).
+@budget(max_heap_allocs: 0)
+pub fn dir_ccw(dir: u8) -> u8 {
+    match dir {
+        2u8 => DIR_WEST,
+        4u8 => DIR_SOUTH,
+        3u8 => DIR_EAST,
+        5u8 => DIR_NORTH,
+        _ => dir,
+    }
+}
+
+/// Returns the axis of `dir`: `0 = X`, `1 = Y`, `2 = Z`.
+@budget(max_heap_allocs: 0)
+pub fn dir_axis(dir: u8) -> u8 {
+    match dir {
+        4u8 => 0u8,
+        5u8 => 0u8,
+        0u8 => 1u8,
+        1u8 => 1u8,
+        _ => 2u8,
+    }
+}
+
+/// Returns `true` when `dir` is `DOWN` or `UP`.
+@budget(max_heap_allocs: 0)
+pub fn dir_is_vertical(dir: u8) -> bool {
+    dir == DIR_DOWN || dir == DIR_UP
+}
+
+/// Matches upstream `MagicHelpers.invertOnFace`: negates `value` for `NORTH`, `DOWN`, `WEST`.
+@budget(max_heap_allocs: 0)
+pub fn invert_on_face(dir: u8, value: i32) -> i32 {
+    if dir == DIR_NORTH || dir == DIR_DOWN || dir == DIR_WEST {
+        -value
+    } else {
+        value
+    }
+}
+
+/// Dimension-qualified block coordinate (mirrors `GlobalPos`).
+@derive(Copy, Eq, Hash)
+pub struct DimPos {
+    /// Dimension integer ID (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Constructs a `DimPos`.
+@budget(max_heap_allocs: 0)
+pub fn dpos(dim: i32, x: i32, y: i32, z: i32) -> DimPos {
+    DimPos { dim, x, y, z }
+}
+
+/// Converts a `DimPos` to its `BlockPos`.
+@budget(max_heap_allocs: 0)
+pub fn dpos_block(p: DimPos) -> BlockPos {
+    BlockPos { x: p.x, y: p.y, z: p.z }
+}
+
+/// 128-bit UUID value (`hi == 0 && lo == 0` represents unset/nil).
+@derive(Copy, Eq, Hash)
+pub struct Uuid128 {
+    /// Most significant 64 bits.
+    pub hi: u64
+    /// Least significant 64 bits.
+    pub lo: u64
+}
+
+/// Nil UUID sentinel (`0, 0`).
+pub const UUID_NIL: Uuid128 = Uuid128 { hi: 0u64, lo: 0u64 }
+
+/// Returns `true` when `u` is the nil UUID.
+@budget(max_heap_allocs: 0)
+pub fn uuid_is_nil(u: Uuid128) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// A canonical block-state string paired with a block coordinate (relative or world).
+pub struct StatePos {
+    /// Canonical `ns:path` or `ns:path[k=v,...]` block-state name.
+    pub state: str
+    /// Relative or world block coordinate.
+    pub pos: BlockPos
+}
+
+/// Clones a `StatePos`.
+pub fn state_pos_clone(sp: StatePos) -> StatePos {
+    StatePos { state: sp.state.clone(), pos: sp.pos }
+}
+
+/// Clones a slice of `StatePos` into a fresh `Vec`.
+pub fn state_pos_vec_clone(xs: [StatePos]) -> Vec<StatePos> {
+    let out: Vec<StatePos> = Vec.with_capacity<StatePos>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(state_pos_clone(xs[i]))
+        i += 1u64
+    }
+    out
+}
+
+/// Serialized block-entity NBT payload paired with a relative block coordinate.
+pub struct TagPos {
+    /// Relative block coordinate within a cut/redprint structure.
+    pub pos: BlockPos
+    /// Raw canonical NBT bytes (populated once `GAP-BG2-01` core BE NBT opcodes land).
+    pub nbt_bytes: Vec<u8>
+}
+
+/// Clones a `TagPos`.
+pub fn tag_pos_clone(tp: TagPos) -> TagPos {
+    let b: Vec<u8> = Vec.with_capacity<u8>(tp.nbt_bytes.len())
+    let i: u64 = 0u64
+    while i < tp.nbt_bytes.len() {
+        b.push(tp.nbt_bytes[i])
+        i += 1u64
+    }
+    TagPos { pos: tp.pos, nbt_bytes: move b }
+}
+
+/// Clones a slice of `TagPos` into a fresh `Vec`.
+pub fn tag_pos_vec_clone(xs: [TagPos]) -> Vec<TagPos> {
+    let out: Vec<TagPos> = Vec.with_capacity<TagPos>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(tag_pos_clone(xs[i]))
+        i += 1u64
+    }
+    out
+}
+
+/// The five powered gadgets in Building Gadgets 2.
+@derive(Copy, Eq)
+pub enum GadgetKind {
+    /// Building Gadget (`gadget_building`).
+    Building
+    /// Exchanging Gadget (`gadget_exchanging`).
+    Exchanging
+    /// Copy Paste Gadget (`gadget_copy_paste`).
+    CopyPaste
+    /// Cut Paste Gadget (`gadget_cut_paste`).
+    CutPaste
+    /// Destruction Gadget (`gadget_destruction`).
+    Destruction
+}
+
+/// All 11 registered gadget operating modes.
+@derive(Copy, Eq)
+pub enum ModeId {
+    /// `buildinggadgets2:build_to_me`.
+    BuildToMe
+    /// `buildinggadgets2:grid`.
+    Grid
+    /// `buildinggadgets2:horizontal_row`.
+    HorizontalRow
+    /// `buildinggadgets2:horizontal_wall`.
+    HorizontalWall
+    /// `buildinggadgets2:stairs`.
+    Stairs
+    /// `buildinggadgets2:surface`.
+    Surface
+    /// `buildinggadgets2:vertical_column`.
+    VerticalColumn
+    /// `buildinggadgets2:vertical_wall`.
+    VerticalWall
+    /// `buildinggadgets2:copy`.
+    Copy
+    /// `buildinggadgets2:cut`.
+    Cut
+    /// `buildinggadgets2:paste`.
+    Paste
+}
+
+/// All 6 `RenderBlock` build/remove animation styles (matching `GadgetNBT.RenderTypes`).
+@derive(Copy, Eq)
+pub enum RenderType {
+    /// Uniform scale from block center (`0`).
+    Grow
+    /// Alpha fade (`1`).
+    Fade
+    /// Vertical squish from bottom (`2`).
+    Squish
+    /// Vertical grow-up with UV clip (`3`).
+    GrowUp
+    /// Vertical rise-up with bottom-up UV clip (`4`).
+    RiseUp
+    /// 40-tick particle-burst snap (`5`).
+    Snap
+}
+
+/// All 7 toggleable gadget settings (matching `GadgetNBT.ToggleableSettings`).
+@derive(Copy, Eq)
+pub enum ToggleSetting {
+    /// Allow exchanging/destroying block entities.
+    AffectTiles
+    /// Include fluids in gadget raycasts.
+    RaytraceFluid
+    /// Offset placement one block upward (or to eye height for `BuildToMe`).
+    PlaceOnTop
+    /// Replace existing blocks (voiding drops) when pasting.
+    PasteReplace
+    /// Next sneak-right-click binds or unbinds an inventory.
+    Bind
+    /// Ignore exact block-state matching on `Surface` / Exchanging.
+    Fuzzy
+    /// Restrict Exchanging modes to orthogonally connected blocks.
+    ConnectedArea
+}
+
+/// All 6 Material List sorting modes (matching `ScrollingMaterialList.SortingModes`).
+@derive(Copy, Eq)
+pub enum SortMode {
+    /// Item display name A to Z.
+    NameAsc
+    /// Item display name Z to A.
+    NameDesc
+    /// Required count ascending.
+    RequiredAsc
+    /// Required count descending.
+    RequiredDesc
+    /// Missing count ascending.
+    MissingAsc
+    /// Missing count descending.
+    MissingDesc
+}
+
+/// Computes `XXH64(full_id, 0)` for a namespaced identifier.
+@budget(max_heap_allocs: 0)
+pub fn id_hash_str(full_id: str) -> u64 {
+    std.hash.xxh64(full_id, 0u64)
+}
+
+/// Returns the canonical `XXH64` hash of `buildinggadgets2:<path>`.
+pub fn bg2_hash(path: str) -> u64 {
+    content.id_hash(MOD_ID, path)
+}
+
+/// Returns the `GadgetKind` for a canonical item hash, or `.None`.
+pub fn gadget_kind_of(item_hash: u64) -> Option<GadgetKind> {
+    if item_hash == bg2_hash(ITM_GADGET_BUILDING) { return .Some(.Building) }
+    if item_hash == bg2_hash(ITM_GADGET_EXCHANGING) { return .Some(.Exchanging) }
+    if item_hash == bg2_hash(ITM_GADGET_COPY_PASTE) { return .Some(.CopyPaste) }
+    if item_hash == bg2_hash(ITM_GADGET_CUT_PASTE) { return .Some(.CutPaste) }
+    if item_hash == bg2_hash(ITM_GADGET_DESTRUCTION) { return .Some(.Destruction) }
+    .None
+}
+
+/// Returns `true` when `item_hash` is `buildinggadgets2:template`.
+pub fn is_template_hash(item_hash: u64) -> bool {
+    item_hash == bg2_hash(ITM_TEMPLATE)
+}
+
+/// Returns `true` when `item_hash` is `buildinggadgets2:redprint`.
+pub fn is_redprint_hash(item_hash: u64) -> bool {
+    item_hash == bg2_hash(ITM_REDPRINT)
+}
+
+/// Returns `true` when `item_hash` is `minecraft:paper`.
+@budget(max_heap_allocs: 0)
+pub fn is_paper_hash(item_hash: u64) -> bool {
+    item_hash == id_hash_str("minecraft:paper")
+}
+
+/// Returns `true` when `item_hash` is valid for Template Manager slot `0` or `1`.
+pub fn tm_slot_accepts(slot: u8, item_hash: u64) -> bool {
+    if item_hash == 0u64 { return false }
+    if slot == 0u8 {
+        return item_hash == bg2_hash(ITM_GADGET_COPY_PASTE)
+            || item_hash == bg2_hash(ITM_GADGET_CUT_PASTE)
+    }
+    if slot == 1u8 {
+        return is_paper_hash(item_hash)
+            || is_template_hash(item_hash)
+            || is_redprint_hash(item_hash)
+    }
+    false
+}
+
+/// Returns the registry path for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn gadget_kind_path(kind: GadgetKind) -> str {
+    match kind {
+        .Building => ITM_GADGET_BUILDING,
+        .Exchanging => ITM_GADGET_EXCHANGING,
+        .CopyPaste => ITM_GADGET_COPY_PASTE,
+        .CutPaste => ITM_GADGET_CUT_PASTE,
+        .Destruction => ITM_GADGET_DESTRUCTION,
+    }
+}
+
+/// Returns the default `ModeId` for `kind` (matching `GadgetNBT.getMode`).
+@budget(max_heap_allocs: 0)
+pub fn default_mode_for(kind: GadgetKind) -> ModeId {
+    match kind {
+        .Building => .BuildToMe,
+        .Exchanging => .Surface,
+        .CopyPaste => .Copy,
+        .CutPaste => .Cut,
+        .Destruction => .Surface,
+    }
+}
+
+/// Returns the sorted list of allowed modes for `kind` (matching `GadgetModes.getModesForGadget`).
+pub fn modes_for_gadget(kind: GadgetKind) -> Vec<ModeId> {
+    let out: Vec<ModeId> = Vec.new<ModeId>()
+    match kind {
+        .Building => {
+            out.push(.BuildToMe)
+            out.push(.Grid)
+            out.push(.HorizontalRow)
+            out.push(.HorizontalWall)
+            out.push(.Stairs)
+            out.push(.Surface)
+            out.push(.VerticalColumn)
+            out.push(.VerticalWall)
+        },
+        .Exchanging => {
+            out.push(.Grid)
+            out.push(.HorizontalRow)
+            out.push(.Surface)
+            out.push(.VerticalColumn)
+        },
+        .CopyPaste => {
+            out.push(.Copy)
+            out.push(.Paste)
+        },
+        .CutPaste => {
+            out.push(.Cut)
+            out.push(.Paste)
+        },
+        .Destruction => {},
+    }
+    out
+}
+
+/// Returns `true` when `mode` is permitted on `kind`.
+@budget(max_heap_allocs: 0)
+pub fn mode_allowed_for(kind: GadgetKind, mode: ModeId) -> bool {
+    match kind {
+        .Building => match mode {
+            .BuildToMe => true,
+            .Grid => true,
+            .HorizontalRow => true,
+            .HorizontalWall => true,
+            .Stairs => true,
+            .Surface => true,
+            .VerticalColumn => true,
+            .VerticalWall => true,
+            _ => false,
+        },
+        .Exchanging => match mode {
+            .Grid => true,
+            .HorizontalRow => true,
+            .Surface => true,
+            .VerticalColumn => true,
+            _ => false,
+        },
+        .CopyPaste => mode == .Copy || mode == .Paste,
+        .CutPaste => mode == .Cut || mode == .Paste,
+        .Destruction => false,
+    }
+}
+
+/// Returns the next mode when rotating through `kind`'s sorted mode list.
+pub fn next_mode_for(kind: GadgetKind, cur: ModeId) -> ModeId {
+    let ms: Vec<ModeId> = modes_for_gadget(kind)
+    if ms.is_empty() { return cur }
+    let i: u64 = 0u64
+    while i < ms.len() {
+        if ms[i] == cur {
+            let nxt: u64 = if i + 1u64 >= ms.len() { 0u64 } else { i + 1u64 }
+            return ms[nxt]
+        }
+        i += 1u64
+    }
+    ms[0u64]
+}
+
+/// Encodes `ModeId` as a `u8` (`0..=10`).
+@budget(max_heap_allocs: 0)
+pub fn mode_to_u8(m: ModeId) -> u8 {
+    match m {
+        .BuildToMe => 0u8,
+        .Grid => 1u8,
+        .HorizontalRow => 2u8,
+        .HorizontalWall => 3u8,
+        .Stairs => 4u8,
+        .Surface => 5u8,
+        .VerticalColumn => 6u8,
+        .VerticalWall => 7u8,
+        .Copy => 8u8,
+        .Cut => 9u8,
+        .Paste => 10u8,
+    }
+}
+
+/// Decodes a `u8` (`0..=10`) into `ModeId`.
+@budget(max_heap_allocs: 0)
+pub fn mode_from_u8(v: u8) -> Option<ModeId> {
+    match v {
+        0u8 => .Some(.BuildToMe),
+        1u8 => .Some(.Grid),
+        2u8 => .Some(.HorizontalRow),
+        3u8 => .Some(.HorizontalWall),
+        4u8 => .Some(.Stairs),
+        5u8 => .Some(.Surface),
+        6u8 => .Some(.VerticalColumn),
+        7u8 => .Some(.VerticalWall),
+        8u8 => .Some(.Copy),
+        9u8 => .Some(.Cut),
+        10u8 => .Some(.Paste),
+        _ => .None,
+    }
+}
+
+/// Returns the upstream registry path for `m`.
+@budget(max_heap_allocs: 0)
+pub fn mode_path(m: ModeId) -> str {
+    match m {
+        .BuildToMe => "build_to_me",
+        .Grid => "grid",
+        .HorizontalRow => "horizontal_row",
+        .HorizontalWall => "horizontal_wall",
+        .Stairs => "stairs",
+        .Surface => "surface",
+        .VerticalColumn => "vertical_column",
+        .VerticalWall => "vertical_wall",
+        .Copy => "copy",
+        .Cut => "cut",
+        .Paste => "paste",
+    }
+}
+
+/// Returns the translation key for `m`.
+@budget(max_heap_allocs: 0)
+pub fn mode_lang_key(m: ModeId) -> str {
+    match m {
+        .BuildToMe => "buildinggadgets2.modes.build_to_me",
+        .Grid => "buildinggadgets2.modes.grid",
+        .HorizontalRow => "buildinggadgets2.modes.horizontal_row",
+        .HorizontalWall => "buildinggadgets2.modes.horizontal_wall",
+        .Stairs => "buildinggadgets2.modes.stairs",
+        .Surface => "buildinggadgets2.modes.surface",
+        .VerticalColumn => "buildinggadgets2.modes.vertical_column",
+        .VerticalWall => "buildinggadgets2.modes.vertical_wall",
+        .Copy => "buildinggadgets2.modes.copy",
+        .Cut => "buildinggadgets2.modes.cut",
+        .Paste => "buildinggadgets2.modes.paste",
+    }
+}
+
+/// Returns the English fallback display name for `m`.
+@budget(max_heap_allocs: 0)
+pub fn mode_fallback_name(m: ModeId) -> str {
+    match m {
+        .BuildToMe => "Build to Me",
+        .Grid => "Grid",
+        .HorizontalRow => "Horizontal Row",
+        .HorizontalWall => "Horizontal Wall",
+        .Stairs => "Stairs",
+        .Surface => "Surface",
+        .VerticalColumn => "Vertical Column",
+        .VerticalWall => "Vertical Wall",
+        .Copy => "Copy",
+        .Cut => "Cut",
+        .Paste => "Paste",
+    }
+}
+
+/// Encodes `RenderType` as `u8` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn render_type_to_u8(rt: RenderType) -> u8 {
+    match rt {
+        .Grow => 0u8,
+        .Fade => 1u8,
+        .Squish => 2u8,
+        .GrowUp => 3u8,
+        .RiseUp => 4u8,
+        .Snap => 5u8,
+    }
+}
+
+/// Decodes `u8` (`0..=5`) into `RenderType`.
+@budget(max_heap_allocs: 0)
+pub fn render_type_from_u8(v: u8) -> Option<RenderType> {
+    match v {
+        0u8 => .Some(.Grow),
+        1u8 => .Some(.Fade),
+        2u8 => .Some(.Squish),
+        3u8 => .Some(.GrowUp),
+        4u8 => .Some(.RiseUp),
+        5u8 => .Some(.Snap),
+        _ => .None,
+    }
+}
+
+/// Returns the next `RenderType`, wrapping from `Snap` back to `Grow`.
+@budget(max_heap_allocs: 0)
+pub fn render_type_next(rt: RenderType) -> RenderType {
+    match rt {
+        .Grow => .Fade,
+        .Fade => .Squish,
+        .Squish => .GrowUp,
+        .GrowUp => .RiseUp,
+        .RiseUp => .Snap,
+        .Snap => .Grow,
+    }
+}
+
+/// Returns the translation key for `rt`.
+@budget(max_heap_allocs: 0)
+pub fn render_type_lang_key(rt: RenderType) -> str {
+    match rt {
+        .Grow => "buildinggadgets2.grow",
+        .Fade => "buildinggadgets2.fade",
+        .Squish => "buildinggadgets2.squish",
+        .GrowUp => "buildinggadgets2.growup",
+        .RiseUp => "buildinggadgets2.riseup",
+        .Snap => "buildinggadgets2.snap",
+    }
+}
+
+/// Returns the English fallback label for `rt`.
+@budget(max_heap_allocs: 0)
+pub fn render_type_fallback(rt: RenderType) -> str {
+    match rt {
+        .Grow => "Grow",
+        .Fade => "Fade",
+        .Squish => "Squish",
+        .GrowUp => "Grow Up",
+        .RiseUp => "Rise Up",
+        .Snap => "The SNAP!",
+    }
+}
+
+/// Returns the animation duration in ticks for `rt` (`40` for `Snap`, `20` otherwise).
+@budget(max_heap_allocs: 0)
+pub fn render_type_max_ticks(rt: RenderType) -> u8 {
+    if rt == .Snap { RENDER_BLOCK_SNAP_TICKS } else { RENDER_BLOCK_MAX_TICKS }
+}
+
+/// Returns the bitmask bit for `s` inside `GadgetData.toggles`.
+@budget(max_heap_allocs: 0)
+pub fn toggle_bit(s: ToggleSetting) -> u8 {
+    match s {
+        .AffectTiles => 1u8 << 0u8,
+        .RaytraceFluid => 1u8 << 1u8,
+        .PlaceOnTop => 1u8 << 2u8,
+        .PasteReplace => 1u8 << 3u8,
+        .Bind => 1u8 << 4u8,
+        .Fuzzy => 1u8 << 5u8,
+        .ConnectedArea => 1u8 << 6u8,
+    }
+}
+
+/// Encodes `ToggleSetting` as `u8` (`0..=6`).
+@budget(max_heap_allocs: 0)
+pub fn toggle_to_u8(s: ToggleSetting) -> u8 {
+    match s {
+        .AffectTiles => 0u8,
+        .RaytraceFluid => 1u8,
+        .PlaceOnTop => 2u8,
+        .PasteReplace => 3u8,
+        .Bind => 4u8,
+        .Fuzzy => 5u8,
+        .ConnectedArea => 6u8,
+    }
+}
+
+/// Decodes `u8` (`0..=6`) into `ToggleSetting`.
+@budget(max_heap_allocs: 0)
+pub fn toggle_from_u8(v: u8) -> Option<ToggleSetting> {
+    match v {
+        0u8 => .Some(.AffectTiles),
+        1u8 => .Some(.RaytraceFluid),
+        2u8 => .Some(.PlaceOnTop),
+        3u8 => .Some(.PasteReplace),
+        4u8 => .Some(.Bind),
+        5u8 => .Some(.Fuzzy),
+        6u8 => .Some(.ConnectedArea),
+        _ => .None,
+    }
+}
+
+/// Returns the next `SortMode`, wrapping around all 6 modes.
+@budget(max_heap_allocs: 0)
+pub fn sort_mode_next(s: SortMode) -> SortMode {
+    match s {
+        .NameAsc => .NameDesc,
+        .NameDesc => .RequiredAsc,
+        .RequiredAsc => .RequiredDesc,
+        .RequiredDesc => .MissingAsc,
+        .MissingAsc => .MissingDesc,
+        .MissingDesc => .NameAsc,
+    }
+}
+
+/// Returns the translation key for `s`.
+@budget(max_heap_allocs: 0)
+pub fn sort_mode_lang_key(s: SortMode) -> str {
+    match s {
+        .NameAsc => "buildinggadgets2.screen.sortaz",
+        .NameDesc => "buildinggadgets2.screen.sortza",
+        .RequiredAsc => "buildinggadgets2.screen.requiredasc",
+        .RequiredDesc => "buildinggadgets2.screen.requireddesc",
+        .MissingAsc => "buildinggadgets2.screen.missingasc",
+        .MissingDesc => "buildinggadgets2.screen.missingdesc",
+    }
+}
+
+/// Returns the English fallback label for `s`.
+@budget(max_heap_allocs: 0)
+pub fn sort_mode_fallback(s: SortMode) -> str {
+    match s {
+        .NameAsc => "Sort A-Z",
+        .NameDesc => "Sort Z-A",
+        .RequiredAsc => "Required Ascending",
+        .RequiredDesc => "Required Descending",
+        .MissingAsc => "Missing Ascending",
+        .MissingDesc => "Missing Descending",
+    }
+}
+
+/// Returns the canonical `XXH64` keybind ID hash for `buildinggadgets2:<path>`.
+pub fn keybind_hash(path: str) -> u64 {
+    content.id_hash(MOD_ID, path)
+}
+
+/// Returns the full namespaced item ID string for any of the 8 BG2 items or `minecraft:paper`, or `""`.
+pub fn known_item_id(item_hash: u64) -> str {
+    if item_hash == bg2_hash(ITM_GADGET_BUILDING) { return "buildinggadgets2:gadget_building" }
+    if item_hash == bg2_hash(ITM_GADGET_EXCHANGING) { return "buildinggadgets2:gadget_exchanging" }
+    if item_hash == bg2_hash(ITM_GADGET_COPY_PASTE) { return "buildinggadgets2:gadget_copy_paste" }
+    if item_hash == bg2_hash(ITM_GADGET_CUT_PASTE) { return "buildinggadgets2:gadget_cut_paste" }
+    if item_hash == bg2_hash(ITM_GADGET_DESTRUCTION) { return "buildinggadgets2:gadget_destruction" }
+    if item_hash == bg2_hash(ITM_TEMPLATE) { return "buildinggadgets2:template" }
+    if item_hash == bg2_hash(ITM_REDPRINT) { return "buildinggadgets2:redprint" }
+    if item_hash == bg2_hash(BLK_TEMPLATE_MANAGER) { return "buildinggadgets2:template_manager" }
+    if item_hash == id_hash_str("minecraft:paper") { return "minecraft:paper" }
+    ""
+}
+
+priv fn make_block_def(hardness: f32, render_layer: u8, flags: u32, state_bits: u16, map_color: u32) -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness: hardness,
+        blast_res: hardness,
+        light_level: 0u8,
+        min_tool_tier: 0u8,
+        tool_kind_mask: 0u16,
+        render_layer: render_layer,
+        flags: flags,
+        state_bits: state_bits,
+        model_id: 0u32,
+        loot_table_id: 0u32,
+        map_color: map_color,
+    }
+}
+
+priv fn make_item_def(max_stack: u16, category: u8, enchantability: u16, energy_cap: u64, flags: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        max_stack: max_stack,
+        durability: 0u32,
+        rarity: content.RARITY_COMMON,
+        category: category,
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 1.0f32,
+        harvest_tier: 0u8,
+        enchantability: enchantability,
+        armor_slot: content.ARMOR_NONE,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        energy_cap: energy_cap,
+        nutrition: 0u16,
+        saturation: 0.0f32,
+        flags: flags,
+        block_id: 0u32,
+        model_id: 0u32,
+        tab_id: content.CREATIVE_TAB_UNASSIGNED,
+    }
+}
+
+priv fn add_kb(mut pack: content.ContentPackBuilder, path: str, default_key: u16) {
+    pack.add_keybind(MOD_ID, path, KEYBIND_CATEGORY, content.KeybindDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        category_off: 0u32,
+        category_len: 0u32,
+        default_key: default_key,
+        mod_mask: 0u16,
+        context: content.KEYCTX_INGAME,
+    })
+}
+
+priv fn add_gadget_item(
+    mut pack: content.ContentPackBuilder,
+    path: str,
+    enchantability: u16,
+    default_max_power: i32,
+) {
+    let flags: u32 = content.ITEM_CONSUME_USE_CLIENT | content.ITEM_CONSUME_USE_ON_CLIENT
+    pack.add_item_in_tab(
+        MOD_ID,
+        path,
+        make_item_def(1u16, content.ITEM_PLAIN, enchantability, default_max_power.to_u64(), flags),
+        MOD_ID,
+        TAB_PATH,
+    )
+    let _ = pack.set_item_bar(
+        MOD_ID,
+        path,
+        component.KEY_ENERGY,
+        "",
+        default_max_power.to_u32(),
+        content.BAR_VIS_NOT_FULL,
+        content.BAR_COLOR_HSV_DURABILITY,
+        0u32,
+        0u8,
+    )
+    let ex: content.ItemExtras = content.item_extras_empty()
+    ex.flags = content.MITX_FLAG_NO_REEQUIP_ANIM
+    let _ = pack.set_item_extras(MOD_ID, path, ex)
+}
+
+/// Registers all Building Gadgets 2 blocks (2), items (8), creative tab (1),
+/// sound event (1), and keybinds (4) into `pack`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    // Creative tab with Building Gadget icon.
+    pack.add_creative_tab_with_icon(
+        MOD_ID,
+        TAB_PATH,
+        TAB_TITLE_KEY,
+        content.CreativeTabDef {
+            id_hash: 0u64,
+            name_off: 0u32,
+            name_len: 0u32,
+            title_off: 0u32,
+            title_len: 0u32,
+            icon_item_id: content.CREATIVE_TAB_ICON_NONE,
+            sort_order: 0u16,
+            flags: 0u16,
+        },
+        MOD_ID,
+        ITM_GADGET_BUILDING,
+    )
+
+    // 1. render_block (no BlockItem, strength 20, non-occluding, propagates skylight, immovable).
+    pack.add_block(
+        MOD_ID,
+        BLK_RENDER_BLOCK,
+        make_block_def(
+            20.0f32,
+            content.RENDER_CUTOUT,
+            content.BLK_NO_SUFFOCATE | content.BLK_NO_REDSTONE_CONDUCT,
+            0u16,
+            0x000000u32,
+        ),
+    )
+    let rb_ex: content.BlockExtras = content.block_extras_default()
+    rb_ex.flags = content.MBLX_PROPAGATES_SKYLIGHT
+    rb_ex.push_reaction = content.PUSH_IMMOVEABLE
+    let _ = pack.set_block_extras(MOD_ID, BLK_RENDER_BLOCK, rb_ex)
+
+    // 2. template_manager (strength 2, horizontal facing, solid, with paired BlockItem).
+    pack.add_block(
+        MOD_ID,
+        BLK_TEMPLATE_MANAGER,
+        make_block_def(2.0f32, content.RENDER_SOLID, content.BLK_OPAQUE, content.STATE_FACING, 0x707070u32),
+    )
+    let _ = pack.set_block_sound(MOD_ID, BLK_TEMPLATE_MANAGER, .Stone)
+    pack.add_item_in_tab(
+        MOD_ID,
+        BLK_TEMPLATE_MANAGER,
+        make_item_def(64u16, content.ITEM_BLOCK_ITEM, 0u16, 0u64, 0u32),
+        MOD_ID,
+        TAB_PATH,
+    )
+
+    // 5 gadgets (exact upstream Registration order).
+    add_gadget_item(mut pack, ITM_GADGET_BUILDING, 0u16, DEF_MAX_POWER_BUILDING)
+    add_gadget_item(mut pack, ITM_GADGET_EXCHANGING, 3u16, DEF_MAX_POWER_EXCHANGING)
+    add_gadget_item(mut pack, ITM_GADGET_COPY_PASTE, 0u16, DEF_MAX_POWER_COPY_PASTE)
+    add_gadget_item(mut pack, ITM_GADGET_CUT_PASTE, 0u16, DEF_MAX_POWER_CUT_PASTE)
+    add_gadget_item(mut pack, ITM_GADGET_DESTRUCTION, 0u16, DEF_MAX_POWER_DESTRUCTION)
+
+    // Template & Redprint (stacksTo 1).
+    pack.add_item_in_tab(
+        MOD_ID,
+        ITM_TEMPLATE,
+        make_item_def(1u16, content.ITEM_PLAIN, 0u16, 0u64, content.ITEM_CONSUME_USE_CLIENT),
+        MOD_ID,
+        TAB_PATH,
+    )
+    pack.add_item_in_tab(
+        MOD_ID,
+        ITM_REDPRINT,
+        make_item_def(1u16, content.ITEM_PLAIN, 0u16, 0u64, 0u32),
+        MOD_ID,
+        TAB_PATH,
+    )
+
+    // Sound: buildinggadgets2:beep (variable range).
+    pack.add_sound(MOD_ID, SND_BEEP, "", content.SoundDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        subtitle_off: 0u32,
+        subtitle_len: 0u32,
+        volume: 1.0f32,
+        pitch: 1.0f32,
+        range: 16.0f32,
+        flags: 0u32,
+    })
+
+    // 4 keybinds (G, U, H, R).
+    add_kb(mut pack, KB_SETTINGS_MENU, KEY_DEFAULT_SETTINGS)
+    add_kb(mut pack, KB_UNDO, KEY_DEFAULT_UNDO)
+    add_kb(mut pack, KB_ANCHOR, KEY_DEFAULT_ANCHOR)
+    add_kb(mut pack, KB_RANGE, KEY_DEFAULT_RANGE)
+}

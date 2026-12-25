@@ -1,0 +1,97 @@
+// Unofficial Marrow port of Direwolf20-MC/BuildingGadgets2 (MIT, v26.1.2.4).
+// Not made by, endorsed by, or affiliated with Direwolf20 or upstream contributors.
+Mod {
+    id: "buildinggadgets2"
+    name: "Building Gadgets 2 (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Both
+    sdk: "^0.3.7"
+    mc: ["26.4.1"]
+    license: "MIT"
+    description: "Build, exchange, copy, cut, paste, and clear structures with five powered gadgets, templates, redprints, and the Template Manager. Unofficial Marrow port of Direwolf20-MC/BuildingGadgets2 (v26.1.2.4)."
+    icon: "assets/buildinggadgets2/icon.png"
+    homepage: "https://github.com/MarrowMC/buildinggadgets2"
+    issues: "https://github.com/MarrowMC/buildinggadgets2/issues"
+    repo: "https://github.com/MarrowMC/buildinggadgets2"
+    authors: ["MarrowMC", "Direwolf20"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/buildinggadgets2" },
+        Credit { name: "Direwolf20 (upstream)", role: "Author", homepage: "https://github.com/Direwolf20-MC/BuildingGadgets2" },
+        Credit { name: "Upstream Building Gadgets 2 contributors (see THIRD_PARTY_NOTICES.md)", role: "Contributor", homepage: "https://github.com/Direwolf20-MC/BuildingGadgets2" }
+    ]
+    links: [
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/building-gadgets" },
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/building-gadgets" }
+    ]
+    has_config_screen: true
+    update_checker: true
+    namespaces: ["buildinggadgets2"]
+    caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ClientTick,
+        .ServerTick,
+        .Input,
+        .PlayerJoin,
+        .PlayerLeave,
+        .BlockPlace,
+        .BlockBreak,
+        .BlockInteract,
+        .WorldLoad,
+        .WorldSave,
+        .WorldRenderInstanced,
+        .Hud2d,
+        .NetC2s,
+        .NetS2c,
+        .ItemAction,
+        .ItemTooltip,
+        .ConfigReload,
+        .CommandExec,
+        .ScreenLifecycle,
+        .PortIo,
+    ]
+    commands: [
+        Command {
+            name: "buildinggadgets2"
+            side: .Server
+            perm_level: 0
+            executable: false
+            children: [
+                Literal {
+                    name: "redprints"
+                    perm_level: 0
+                    executable: false
+                    children: [
+                        Literal { name: "list", perm_level: 0, executable: true },
+                        Literal {
+                            name: "remove"
+                            perm_level: 3
+                            executable: false
+                            children: [
+                                Arg { name: "name", kind: .Word, perm_level: 3, executable: true }
+                            ]
+                        },
+                        Literal {
+                            name: "give"
+                            perm_level: 3
+                            executable: false
+                            children: [
+                                Arg {
+                                    name: "name"
+                                    kind: .Word
+                                    perm_level: 3
+                                    executable: false
+                                    children: [
+                                        Arg { name: "targets", kind: .Player, perm_level: 3, executable: true }
+                                    ]
+                                }
+                            ]
+                        },
+                    ]
+                }
+            ]
+        }
+    ]
+    deps: []
+}

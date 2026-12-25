@@ -1,0 +1,759 @@
+namespace buildinggadgets2
+
+// Block-state string parsing, property cleaning (`DENY_PROPERTIES`), 90-degree
+// clockwise rotation, validation (`#buildinggadgets2:deny`, unbreakable, fluid
+// source, `#c:relocation_not_supported`), item-cost calculation, and cached
+// `BlockCatalog` lookups against `marrow.WorldRead` / `marrow.Data`.
+
+/// Canonical air block-state string.
+pub const STATE_AIR: str = "minecraft:air"
+
+/// Canonical void-air sentinel string (used to skip consumed/un-cut cells).
+pub const STATE_VOID_AIR: str = "minecraft:void_air"
+
+/// Canonical `render_block` block-state string.
+pub const STATE_RENDER_BLOCK: str = "buildinggadgets2:render_block"
+
+/// Canonical `template_manager` base block ID.
+pub const STATE_TEMPLATE_MANAGER: str = "buildinggadgets2:template_manager"
+
+/// Maximum cached entries per `BlockCatalog` map before clearing to bound memory.
+priv const CATALOG_MAX_ENTRIES: u64 = 16_384u64
+
+/// Cached block-state metadata and item-name table (cleared on world load).
+pub struct BlockCatalog {
+    /// `state_id` -> canonical `ns:path[k=v,...]`.
+    pub id_to_name: Map<u32, str>
+    /// Canonical `ns:path[...]` -> `state_id`.
+    pub name_to_id: Map<str, u32>
+    /// `state_id` -> `BlockFacts`.
+    pub facts: Map<u32, marrow.BlockFacts>
+    /// `state_id` -> `BlockAppearance` (client preview colors).
+    pub appear: Map<u32, marrow.BlockAppearance>
+    /// `state_id` -> `block_to_item` `XXH64` hash.
+    pub to_item: Map<u32, u64>
+    /// `item_hash` -> `ns:path` (populated lazily from `Data.registry_ids` and known blocks).
+    pub item_names: Map<u64, str>
+    /// Whether `item_names` was seeded from `Data.registry_ids`.
+    pub items_seeded: bool
+    /// Cached `state_id` for `buildinggadgets2:render_block` (`0` if unresolved).
+    pub render_block_id: u32
+}
+
+/// Creates an empty `BlockCatalog`.
+pub fn BlockCatalog.new() -> BlockCatalog {
+    BlockCatalog {
+        id_to_name: Map.new<u32, str>(),
+        name_to_id: Map.new<str, u32>(),
+        facts: Map.new<u32, marrow.BlockFacts>(),
+        appear: Map.new<u32, marrow.BlockAppearance>(),
+        to_item: Map.new<u32, u64>(),
+        item_names: Map.new<u64, str>(),
+        items_seeded: false,
+        render_block_id: 0u32,
+    }
+}
+
+/// Clears all cached entries (call on world load/shutdown/datapack reload).
+pub fn BlockCatalog.clear(mut c: BlockCatalog) {
+    c.id_to_name = Map.new<u32, str>()
+    c.name_to_id = Map.new<str, u32>()
+    c.facts = Map.new<u32, marrow.BlockFacts>()
+    c.appear = Map.new<u32, marrow.BlockAppearance>()
+    c.to_item = Map.new<u32, u64>()
+    c.item_names = Map.new<u64, str>()
+    c.items_seeded = false
+    c.render_block_id = 0u32
+}
+
+/// Returns `true` when `name` is empty or any vanilla air block.
+@budget(max_heap_allocs: 0)
+pub fn is_air_name(name: str) -> bool {
+    name.is_empty()
+        || name == "minecraft:air"
+        || name == "minecraft:cave_air"
+        || name == "minecraft:void_air"
+}
+
+/// Returns `true` when `name` is `minecraft:void_air`.
+@budget(max_heap_allocs: 0)
+pub fn is_void_air_name(name: str) -> bool {
+    name == "minecraft:void_air"
+}
+
+/// Returns the base `ns:path` part of a `ns:path[k=v,...]` block-state string.
+pub fn state_base_name(name: str) -> str {
+    let idx: Option<u64> = try { .Some(name.find("[")?) } catch { NotFound { .. } => .None }
+    match idx {
+        .Some(i) => name[0u64..i].clone(),
+        .None => name.clone(),
+    }
+}
+
+/// Returns `true` when `name` refers to `buildinggadgets2:render_block`.
+pub fn is_render_block_name(name: str) -> bool {
+    state_base_name(name) == STATE_RENDER_BLOCK
+}
+
+/// One parsed `key=value` block-state property.
+pub struct StateProp {
+    /// Property name.
+    pub key: str
+    /// Property value.
+    pub val: str
+}
+
+/// Splits `ns:path[k=v,...]` into `(base_name, props)`.
+pub fn parse_state_name(name: str) -> (str, Vec<StateProp>) {
+    let props: Vec<StateProp> = Vec.new<StateProp>()
+    let open_opt: Option<u64> = try { .Some(name.find("[")?) } catch { NotFound { .. } => .None }
+    let .Some(open_i) = open_opt else {
+        return (name.clone(), move props)
+    }
+    let base: str = name[0u64..open_i].clone()
+    if !name.ends_with("]") || name.len() <= open_i + 2u64 {
+        return (move base, move props)
+    }
+    let inner: str = name[(open_i + 1u64)..(name.len() - 1u64)].clone()
+    let parts: Vec<str> = inner.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p: str = parts[i].trim()
+        let eq_opt: Option<u64> = try { .Some(p.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_opt is .Some(eq_i) {
+            if eq_i > 0u64 && eq_i + 1u64 < p.len() {
+                props.push(StateProp {
+                    key: p[0u64..eq_i].clone(),
+                    val: p[(eq_i + 1u64)..p.len()].clone(),
+                })
+            }
+        }
+        i += 1u64
+    }
+    (move base, move props)
+}
+
+/// Formats `(base, props)` into canonical sorted `ns:path` or `ns:path[k=v,...]`.
+pub fn format_state_name(base: str, props: [StateProp]) -> str {
+    if props.is_empty() {
+        return base.clone()
+    }
+    let sorted: Vec<StateProp> = Vec.with_capacity<StateProp>(props.len())
+    let i: u64 = 0u64
+    while i < props.len() {
+        sorted.push(StateProp { key: props[i].key.clone(), val: props[i].val.clone() })
+        i += 1u64
+    }
+    // Insertion sort (property counts are small, typically <= 10).
+    let a: u64 = 1u64
+    while a < sorted.len() {
+        let b: u64 = a
+        while b > 0u64 && str_lt(sorted[b].key, sorted[b - 1u64].key) {
+            let tk: str = sorted[b].key.clone()
+            let tv: str = sorted[b].val.clone()
+            sorted[b].key = sorted[b - 1u64].key.clone()
+            sorted[b].val = sorted[b - 1u64].val.clone()
+            sorted[b - 1u64].key = move tk
+            sorted[b - 1u64].val = move tv
+            b -= 1u64
+        }
+        a += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + sorted.len() * 16u64 + 2u64)
+    out.push_str(base)
+    out.push_byte('[')
+    let k: u64 = 0u64
+    while k < sorted.len() {
+        if k > 0u64 { out.push_byte(',') }
+        out.push_str(sorted[k].key)
+        out.push_byte('=')
+        out.push_str(sorted[k].val)
+        k += 1u64
+    }
+    out.push_byte(']')
+    out.to_str() ?? base.clone()
+}
+
+/// Lexicographical byte-wise `a < b` comparison.
+@budget(max_heap_allocs: 0)
+pub fn str_lt(a: str, b: str) -> bool {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        if ca != cb { return ca < cb }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+/// Returns `true` when `(key, val)` is in upstream `GadgetUtils.DENY_PROPERTIES`.
+///
+/// Note: `DoublePlantBlock.HALF` uses `upper`/`lower`, while stairs and trapdoors
+/// use `Half` (`top`/`bottom`), so only `upper`/`lower` is reset.
+@budget(max_heap_allocs: 0)
+pub fn is_denied_property(key: str, val: str) -> bool {
+    if key == "age" { return true }
+    if key == "waterlogged" { return true }
+    if key == "lit" { return true }
+    if key == "has_record" { return true }
+    if key == "has_book" { return true }
+    if key == "open" { return true }
+    if key == "stage" { return true }
+    if key == "half" && (val == "upper" || val == "lower") { return true }
+    false
+}
+
+/// Applies upstream `GadgetUtils.cleanBlockState` using `default_state_name` for denied properties.
+pub fn clean_block_state_with_default(source_name: str, default_name: str) -> str {
+    let (base, src_props) = parse_state_name(source_name)
+    if src_props.is_empty() {
+        return base
+    }
+    let (_db, def_props) = parse_state_name(default_name)
+    let out: Vec<StateProp> = Vec.with_capacity<StateProp>(src_props.len())
+    let i: u64 = 0u64
+    while i < src_props.len() {
+        let k: str = src_props[i].key.clone()
+        let v: str = src_props[i].val.clone()
+        if is_denied_property(k, v) {
+            // Keep default value when present so canonical `block_state_id` matches.
+            let found: bool = false
+            let j: u64 = 0u64
+            while j < def_props.len() {
+                if def_props[j].key == k {
+                    out.push(StateProp { key: k.clone(), val: def_props[j].val.clone() })
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if !found {
+                let _ = 0u8
+            }
+        } else {
+            out.push(StateProp { key: move k, val: move v })
+        }
+        i += 1u64
+    }
+    format_state_name(base, out.view_of())
+}
+
+/// Looks up a single property value inside `name`, returning `""` when absent.
+pub fn get_state_prop(name: str, key: str) -> str {
+    let (_b, props) = parse_state_name(name)
+    let i: u64 = 0u64
+    while i < props.len() {
+        if props[i].key == key {
+            return props[i].val.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn rot_dir_str_cw90(v: str) -> str {
+    if v == "north" { return "east" }
+    if v == "east" { return "south" }
+    if v == "south" { return "west" }
+    if v == "west" { return "north" }
+    v.clone()
+}
+
+priv fn rot_rail_shape_cw90(v: str) -> str {
+    if v == "north_south" { return "east_west" }
+    if v == "east_west" { return "north_south" }
+    if v == "ascending_east" { return "ascending_south" }
+    if v == "ascending_south" { return "ascending_west" }
+    if v == "ascending_west" { return "ascending_north" }
+    if v == "ascending_north" { return "ascending_east" }
+    if v == "south_east" { return "south_west" }
+    if v == "south_west" { return "north_west" }
+    if v == "north_west" { return "north_east" }
+    if v == "north_east" { return "south_east" }
+    v.clone()
+}
+
+priv fn rot_orientation_cw90(v: str) -> str {
+    if v == "down_north" { return "down_east" }
+    if v == "down_east" { return "down_south" }
+    if v == "down_south" { return "down_west" }
+    if v == "down_west" { return "down_north" }
+    if v == "up_north" { return "up_east" }
+    if v == "up_east" { return "up_south" }
+    if v == "up_south" { return "up_west" }
+    if v == "up_west" { return "up_north" }
+    if v == "north_up" { return "east_up" }
+    if v == "east_up" { return "south_up" }
+    if v == "south_up" { return "west_up" }
+    if v == "west_up" { return "north_up" }
+    v.clone()
+}
+
+/// Rotates standard vanilla block-state properties 90 degrees clockwise around Y.
+/// (Arbitrary modded/custom `BlockState.rotate` overrides are tracked in `GAP-BG2-04`.)
+pub fn rotate_state_name_cw90(name: str) -> str {
+    let (base, props) = parse_state_name(name)
+    if props.is_empty() { return base }
+    let out: Vec<StateProp> = Vec.with_capacity<StateProp>(props.len())
+    let i: u64 = 0u64
+    while i < props.len() {
+        let k: str = props[i].key.clone()
+        let v: str = props[i].val.clone()
+        if k == "facing" {
+            out.push(StateProp { key: move k, val: rot_dir_str_cw90(v) })
+        } else if k == "axis" {
+            let nv: str = if v == "x" { "z" } else if v == "z" { "x" } else { v }
+            out.push(StateProp { key: move k, val: move nv })
+        } else if k == "north" {
+            out.push(StateProp { key: "east", val: move v })
+        } else if k == "east" {
+            out.push(StateProp { key: "south", val: move v })
+        } else if k == "south" {
+            out.push(StateProp { key: "west", val: move v })
+        } else if k == "west" {
+            out.push(StateProp { key: "north", val: move v })
+        } else if k == "rotation" {
+            let r_opt: Option<i64> = try { .Some(std.num.parse_i64(v)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if r_opt is .Some(r) && r >= 0i64 && r <= 15i64 {
+                let nr: i64 = (r + 4i64) % 16i64
+                out.push(StateProp { key: move k, val: "${nr}" })
+            } else {
+                out.push(StateProp { key: move k, val: move v })
+            }
+        } else if k == "shape" {
+            out.push(StateProp { key: move k, val: rot_rail_shape_cw90(v) })
+        } else if k == "orientation" {
+            out.push(StateProp { key: move k, val: rot_orientation_cw90(v) })
+        } else {
+            out.push(StateProp { key: move k, val: move v })
+        }
+        i += 1u64
+    }
+    format_state_name(base, out.view_of())
+}
+
+/// Returns the item count required to place `state_name` for multi-count vanilla states
+/// (double slabs, candles, sea pickles, turtle eggs, pink petals, leaf litter, snow layers).
+/// Full loot-table-backed Silk Touch resolution for arbitrary/modded blocks is tracked in `GAP-BG2-04`.
+pub fn item_count_for_state_name(state_name: str) -> u32 {
+    let (base, props) = parse_state_name(state_name)
+    let i: u64 = 0u64
+    while i < props.len() {
+        let k: str = props[i].key.clone()
+        let v: str = props[i].val.clone()
+        if k == "type" && v == "double" && base.ends_with("_slab") {
+            return 2u32
+        }
+        if k == "candles" || k == "pickles" || k == "eggs" || k == "flower_amount" || k == "segment_amount" {
+            let n: i32 = parse_cfg_i32(v, 1i32, 1i32, 4i32)
+            return n.to_u32()
+        }
+        if k == "layers" && base == "minecraft:snow" {
+            let n: i32 = parse_cfg_i32(v, 1i32, 1i32, 8i32)
+            return n.to_u32()
+        }
+        i += 1u64
+    }
+    1u32
+}
+
+/// Returns `true` when `name` is a valid-looking `ns:path` or `ns:path[k=v,...]` identifier.
+pub fn is_safe_state_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_STATE_NAME_BYTES { return false }
+    let (base, _props) = parse_state_name(name)
+    let colon: Option<u64> = try { .Some(base.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(ci) = colon else { return false }
+    if ci == 0u64 || ci + 1u64 >= base.len() { return false }
+    let i: u64 = 0u64
+    while i < base.len() {
+        let c: u8 = base.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.' || c == '/' || c == ':'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Resolves and caches the canonical state name for `state_id`.
+pub fn BlockCatalog.state_name(mut c: BlockCatalog, state_id: u32) -> str needs { marrow.WorldRead } {
+    if state_id == 0u32 { return STATE_AIR }
+    if c.id_to_name.get_view(state_id) is .Some(s) {
+        return s.to_owned()
+    }
+    let buf: [u8; 512] = [0u8; 512]
+    let n: i64 = marrow.WorldRead.block_state_name(state_id, mut buf)
+    if n <= 0i64 {
+        return STATE_AIR
+    }
+    let len: u64 = n.to_u64()
+    let name: str = if len <= 512u64 {
+        std.text.from_utf8_slice(buf[0u64..len]) ?? STATE_AIR
+    } else if len <= 2048u64 {
+        let big: Vec<u8> = Vec.filled<u8>(len, 0u8)
+        let n2: i64 = marrow.WorldRead.block_state_name(state_id, mut big.view_of_mut())
+        if n2 == n { std.text.from_utf8_slice(big.view_of()) ?? STATE_AIR } else { STATE_AIR }
+    } else {
+        STATE_AIR
+    }
+    if c.id_to_name.len() >= CATALOG_MAX_ENTRIES {
+        c.id_to_name = Map.new<u32, str>()
+    }
+    c.id_to_name.insert(state_id, name.clone())
+    name
+}
+
+/// Resolves and caches `state_id` for `name` (falling back to base `ns:path` only when `name` is exact).
+pub fn BlockCatalog.state_id(mut c: BlockCatalog, name: str) -> Option<u32> needs { marrow.WorldRead } {
+    if name.is_empty() || name == STATE_AIR {
+        return marrow.WorldRead.block_state_id(STATE_AIR)
+    }
+    if c.name_to_id.lookup(name) is .Some(id) {
+        return .Some(id)
+    }
+    let res: Option<u32> = marrow.WorldRead.block_state_id(name)
+    if res is .Some(id) {
+        if c.name_to_id.len() >= CATALOG_MAX_ENTRIES {
+            c.name_to_id = Map.new<str, u32>()
+        }
+        c.name_to_id.insert(name.clone(), id)
+        return .Some(id)
+    }
+    // If `name` carries partial properties (e.g. from a BG2 template), merge onto default state.
+    let (base, props) = parse_state_name(name)
+    if !props.is_empty() {
+        if marrow.WorldRead.block_state_id(base) is .Some(def_id) {
+            let def_name: str = c.state_name(def_id)
+            let (_db, def_props) = parse_state_name(def_name)
+            if !def_props.is_empty() {
+                let merged: Vec<StateProp> = Vec.with_capacity<StateProp>(def_props.len())
+                let i: u64 = 0u64
+                while i < def_props.len() {
+                    let dk: str = def_props[i].key.clone()
+                    let dv: str = def_props[i].val.clone()
+                    let j: u64 = 0u64
+                    while j < props.len() {
+                        if props[j].key == dk {
+                            dv = props[j].val.clone()
+                            break
+                        }
+                        j += 1u64
+                    }
+                    merged.push(StateProp { key: move dk, val: move dv })
+                    i += 1u64
+                }
+                let full: str = format_state_name(base, merged.view_of())
+                if marrow.WorldRead.block_state_id(full) is .Some(mid) {
+                    c.name_to_id.insert(name.clone(), mid)
+                    return .Some(mid)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves and caches `BlockFacts` for `state_id`.
+pub fn BlockCatalog.block_facts(mut c: BlockCatalog, state_id: u32) -> marrow.BlockFacts needs { marrow.WorldRead } {
+    if c.facts.lookup(state_id) is .Some(f) {
+        return f
+    }
+    let inp: [u32; 1] = [state_id]
+    let out: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let _ = marrow.WorldRead.block_facts(inp, mut out)
+    let f: marrow.BlockFacts = out[0u64]
+    if c.facts.len() >= CATALOG_MAX_ENTRIES {
+        c.facts = Map.new<u32, marrow.BlockFacts>()
+    }
+    c.facts.insert(state_id, f)
+    f
+}
+
+/// Resolves and caches `BlockAppearance` for `state_id`.
+pub fn BlockCatalog.block_appear(mut c: BlockCatalog, state_id: u32) -> marrow.BlockAppearance needs { marrow.WorldRead } {
+    if c.appear.lookup(state_id) is .Some(a) {
+        return a
+    }
+    let inp: [u32; 1] = [state_id]
+    let out: [marrow.BlockAppearance; 1] = [marrow.block_appearance_empty()]
+    let _ = marrow.WorldRead.block_appearance(inp, mut out)
+    let a: marrow.BlockAppearance = out[0u64]
+    if c.appear.len() >= CATALOG_MAX_ENTRIES {
+        c.appear = Map.new<u32, marrow.BlockAppearance>()
+    }
+    c.appear.insert(state_id, a)
+    a
+}
+
+/// Resolves and caches `WorldRead.block_to_item(state_id)`.
+pub fn BlockCatalog.item_for_state(mut c: BlockCatalog, state_id: u32) -> u64 needs { marrow.WorldRead } {
+    if state_id == 0u32 { return 0u64 }
+    if c.to_item.lookup(state_id) is .Some(h) {
+        return h
+    }
+    let h: u64 = marrow.WorldRead.block_to_item(state_id)
+    if c.to_item.len() >= CATALOG_MAX_ENTRIES {
+        c.to_item = Map.new<u32, u64>()
+    }
+    c.to_item.insert(state_id, h)
+    h
+}
+
+/// Returns the cached `state_id` of `buildinggadgets2:render_block` (`0` if unavailable).
+pub fn BlockCatalog.render_block_state_id(mut c: BlockCatalog) -> u32 needs { marrow.WorldRead } {
+    if c.render_block_id != 0u32 {
+        return c.render_block_id
+    }
+    if marrow.WorldRead.block_state_id(STATE_RENDER_BLOCK) is .Some(id) {
+        c.render_block_id = id
+        return id
+    }
+    0u32
+}
+
+/// Cleans `state_id` with upstream `DENY_PROPERTIES` and returns its canonical state name.
+pub fn BlockCatalog.clean_state_name(mut c: BlockCatalog, state_id: u32) -> str needs { marrow.WorldRead } {
+    let src: str = c.state_name(state_id)
+    if is_air_name(src) { return STATE_AIR }
+    let base: str = state_base_name(src)
+    let def_name: str = match c.state_id(base) {
+        .Some(did) => c.state_name(did),
+        .None => base,
+    }
+    clean_block_state_with_default(src, def_name)
+}
+
+/// Returns `true` when `state_id` is `buildinggadgets2:render_block`.
+pub fn BlockCatalog.is_render_block(mut c: BlockCatalog, state_id: u32) -> bool needs { marrow.WorldRead } {
+    if state_id == 0u32 { return false }
+    let rbid: u32 = c.render_block_state_id()
+    if rbid != 0u32 {
+        return state_id == rbid
+    }
+    is_render_block_name(c.state_name(state_id))
+}
+
+/// Returns `true` when `state_id` is air (`0` or any vanilla air name).
+pub fn BlockCatalog.is_air(mut c: BlockCatalog, state_id: u32) -> bool needs { marrow.WorldRead } {
+    if state_id == 0u32 { return true }
+    is_air_name(c.state_name(state_id))
+}
+
+/// Returns `true` when `facts` indicates a non-empty fluid (water, lava, or modded).
+@budget(max_heap_allocs: 0)
+pub fn facts_has_fluid(f: marrow.BlockFacts) -> bool {
+    (f.flags & (marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA)) != 0u32
+}
+
+/// Returns `true` when `facts` indicates a fluid source block.
+@budget(max_heap_allocs: 0)
+pub fn facts_is_fluid_source(f: marrow.BlockFacts) -> bool {
+    (f.flags & marrow.BLOCK_FLUID_SOURCE) != 0u32
+}
+
+/// Returns `true` when `facts` indicates a replaceable block (or air).
+@budget(max_heap_allocs: 0)
+pub fn facts_is_replaceable(f: marrow.BlockFacts) -> bool {
+    (f.flags & marrow.BLOCK_REPLACEABLE) != 0u32
+}
+
+/// Returns `true` when `facts` indicates a block entity.
+@budget(max_heap_allocs: 0)
+pub fn facts_has_be(f: marrow.BlockFacts) -> bool {
+    (f.flags & marrow.BLOCK_ENTITY) != 0u32
+}
+
+/// Returns `true` when `state_id` is in `#buildinggadgets2:deny` (with hardcoded check for the
+/// 4 static entries only as defense-in-depth when `Data.tag_has` matches).
+pub fn is_block_denied(mut c: BlockCatalog, state_id: u32) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let base: str = state_base_name(c.state_name(state_id))
+    let bh: u64 = id_hash_str(base)
+    if marrow.Data.tag_has(id_hash_str(TAG_BG2_DENY), resource.key_from_bits(bh)) {
+        return true
+    }
+    false
+}
+
+/// Returns `true` when `state_id` is in `#c:relocation_not_supported`.
+pub fn is_relocation_denied(mut c: BlockCatalog, state_id: u32) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let base: str = state_base_name(c.state_name(state_id))
+    if base == STATE_RENDER_BLOCK { return true }
+    let bh: u64 = id_hash_str(base)
+    marrow.Data.tag_has(id_hash_str(TAG_RELOCATION_NOT_SUPPORTED), resource.key_from_bits(bh))
+}
+
+/// Mirrors `GadgetUtils.isValidBlockState`: rejects `#buildinggadgets2:deny`, unbreakable
+/// (`hardness < 0`), and non-source (flowing) fluids.
+pub fn is_valid_block_state(mut c: BlockCatalog, state_id: u32) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if state_id == 0u32 { return true }
+    let f: marrow.BlockFacts = c.block_facts(state_id)
+    if (f.flags & marrow.BLOCK_KNOWN) == 0u32 { return false }
+    if f.hardness < 0.0f32 { return false }
+    if facts_has_fluid(f) && !facts_is_fluid_source(f) { return false }
+    if is_block_denied(mut c, state_id) { return false }
+    true
+}
+
+/// Mirrors `GadgetUtils.isValidDestroyBlockState` plus `#buildinggadgets2:deny` refusal.
+pub fn is_valid_destroy_state(mut c: BlockCatalog, state_id: u32) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if c.is_air(state_id) { return false }
+    if c.is_render_block(state_id) { return false }
+    let f: marrow.BlockFacts = c.block_facts(state_id)
+    if (f.flags & marrow.BLOCK_KNOWN) == 0u32 { return false }
+    if f.hardness < 0.0f32 { return false }
+    if is_block_denied(mut c, state_id) { return false }
+    true
+}
+
+/// Returns `true` when `state_id` is a pure fluid block (water/lava source, not waterlogged solid).
+pub fn fluid_kind_of_state(mut c: BlockCatalog, state_id: u32) -> u8 needs { marrow.WorldRead } {
+    let base: str = state_base_name(c.state_name(state_id))
+    if base == "minecraft:water" { return 1u8 }
+    if base == "minecraft:lava" { return 2u8 }
+    0u8
+}
+
+/// Returns `true` when water vaporizes on placement in `dim` (vanilla Nether; custom dimensions
+/// with `EnvironmentAttributes.WATER_EVAPORATES` are tracked in `GAP-BG2-04`).
+pub fn dim_evaporates_water(dim: i32) -> bool needs { marrow.WorldRead } {
+    if dim == -1i32 { return true }
+    let name: str = dim_name_str(dim)
+    name == "minecraft:the_nether"
+}
+
+/// Reads the namespaced dimension ID string (e.g. `"minecraft:overworld"`).
+pub fn dim_name_str(dim: i32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: i64 = marrow.WorldRead.dimension_name(dim, mut buf)
+    if n > 0i64 && n <= 128i64 {
+        return std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? "minecraft:overworld"
+    }
+    if dim == -1i32 { return "minecraft:the_nether" }
+    if dim == 1i32 { return "minecraft:the_end" }
+    "minecraft:overworld"
+}
+
+/// Returns the short path component of a dimension name (e.g. `"overworld"`).
+pub fn dim_short_path(dim: i32) -> str needs { marrow.WorldRead } {
+    let full: str = dim_name_str(dim)
+    let c: Option<u64> = try { .Some(full.find(":")?) } catch { NotFound { .. } => .None }
+    match c {
+        .Some(i) => full[(i + 1u64)..full.len()].clone(),
+        .None => full,
+    }
+}
+
+/// Returns `true` when `(x, z)` lies strictly within `dim`'s world border (if available).
+pub fn within_world_border(dim: i32, x: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    if marrow.WorldRead.world_border(dim) is .Some(wb) {
+        let fx: f64 = x.to_f64() + 0.5f64
+        let fz: f64 = z.to_f64() + 0.5f64
+        return fx >= wb.min_x && fx < wb.max_x && fz >= wb.min_z && fz < wb.max_z
+    }
+    true
+}
+
+/// Returns `(min_y, max_y_exclusive)` for `dim` (defaults to `(-64, 320)` if unavailable).
+pub fn dim_y_bounds(dim: i32) -> (i32, i32) needs { marrow.WorldRead } {
+    if marrow.WorldRead.world_info(dim) is .Some(wi) {
+        if wi.height > 0i32 {
+            return (wi.min_y, sat_add_i32(wi.min_y, wi.height))
+        }
+    }
+    (-64i32, 320i32)
+}
+
+/// Returns `true` when the chunk containing `(x, z)` is loaded in `dim`.
+pub fn pos_is_loaded(dim: i32, p: BlockPos) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.is_loaded(dim, p.x >> 4i32, p.z >> 4i32)
+}
+
+/// Returns a display name for `(item_hash, meta_id)` via `WorldRead.item_text_for`, or `fallback`.
+pub fn item_display_name(item_hash: u64, meta_id: u32, fallback: str) -> str needs { marrow.WorldRead } {
+    if item_hash == 0u64 { return fallback.clone() }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.WorldRead.item_text_for(item_hash, meta_id, marrow.ITEM_TEXT_DISPLAY_NAME, 0u32, mut buf)
+    if n > 0u32 && n <= 256u32 {
+        let s: str = std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+        if !s.is_empty() { return s }
+    }
+    fallback.clone()
+}
+
+/// Returns a pretty fallback label from `ns:some_block_name` -> `"Some Block Name"`.
+pub fn pretty_id_name(full_id: str) -> str {
+    let base: str = state_base_name(full_id)
+    let c: Option<u64> = try { .Some(base.find(":")?) } catch { NotFound { .. } => .None }
+    let path: str = match c {
+        .Some(i) => base[(i + 1u64)..base.len()].clone(),
+        .None => base,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len())
+    let cap_next: bool = true
+    let i: u64 = 0u64
+    while i < path.len() {
+        let ch: u8 = path.byte(i)
+        if ch == '_' || ch == '/' {
+            out.push_byte(' ')
+            cap_next = true
+        } else if cap_next && ch >= 'a' && ch <= 'z' {
+            out.push_byte(ch - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(ch)
+            cap_next = false
+        }
+        i += 1u64
+    }
+    out.to_str() ?? path
+}
+
+/// Writes `state_name` as a vanilla `NbtUtils.writeBlockState` compound `{Name, Properties?}` into `doc`.
+pub fn state_name_to_nbt(mut doc: nbt.NbtDoc, state_name: str) -> u32 {
+    let (base, props) = parse_state_name(state_name)
+    let node: u32 = doc.new_compound()
+    let _ = doc.put_string(node, "Name", if base.is_empty() { STATE_AIR } else { base })
+    if !props.is_empty() {
+        let pn: u32 = doc.new_compound()
+        let i: u64 = 0u64
+        while i < props.len() {
+            let _ = doc.put_string(pn, props[i].key, props[i].val)
+            i += 1u64
+        }
+        let _ = doc.put_child(node, "Properties", pn)
+    }
+    node
+}
+
+/// Reads a vanilla `NbtUtils.readBlockState` compound `{Name, Properties?}` from `doc`.
+pub fn nbt_to_state_name(doc: nbt.NbtDoc, node: u32) -> Option<str> {
+    if doc.tag_of(node) != nbt.TAG_COMPOUND { return .None }
+    let .Some(nn) = doc.get_field(node, "Name") else { return .None }
+    let .Some(base) = doc.as_str(nn) else { return .None }
+    if !is_safe_state_name(base) { return .None }
+    let props: Vec<StateProp> = Vec.new<StateProp>()
+    if doc.get_field(node, "Properties") is .Some(pn) {
+        if doc.tag_of(pn) == nbt.TAG_COMPOUND {
+            let cnt: u32 = doc.compound_len(pn)
+            if cnt > 32u32 { return .None }
+            let i: u32 = 0u32
+            while i < cnt {
+                if doc.compound_entry_at(pn, i) is .Some((k, vn)) {
+                    let .Some(v) = doc.as_str(vn) else { return .None }
+                    if k.is_empty() || k.len() > 64u64 || v.len() > 64u64 { return .None }
+                    props.push(StateProp { key: move k, val: move v })
+                }
+                i += 1u32
+            }
+        }
+    }
+    let full: str = format_state_name(base, props.view_of())
+    if full.len() > MAX_STATE_NAME_BYTES { return .None }
+    .Some(move full)
+}

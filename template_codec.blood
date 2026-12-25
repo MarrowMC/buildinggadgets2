@@ -1,0 +1,850 @@
+namespace buildinggadgets2
+
+// BG2 `BG2Data` packed NBT/SNBT codec, BG2 clipboard JSON encoder/decoder,
+// legacy BG1 base64+gzip NBT template decoder (with strict decompression-bomb
+// and allocation limits), and compact RLE binary wire codec for `Net` & `Save`.
+
+/// Hard cap on inbound template JSON size (`2 MiB`).
+pub const MAX_TEMPLATE_JSON_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+
+/// Hard cap on legacy BG1 base64 `body` length (`1 MiB`).
+pub const MAX_BG1_B64_BYTES: u64 = 1024u64 * 1024u64
+
+/// Hard cap on decompressed legacy BG1 NBT bytes (`2 MiB`, replaces upstream `unlimitedHeap()`).
+pub const MAX_BG1_UNCOMP_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+
+/// Maximum allowed expansion ratio for legacy BG1 compressed payloads larger than `4 KiB`.
+pub const MAX_BG1_RATIO: u64 = 128u64
+
+/// Maximum NBT/SNBT nesting depth accepted during template import.
+pub const MAX_TEMPLATE_NBT_DEPTH: u32 = 16u32
+
+/// Maximum NBT/SNBT node count accepted during template import.
+pub const MAX_TEMPLATE_NBT_NODES: u32 = 250_000u32
+
+/// Maximum distinct block states in a single template palette.
+pub const MAX_TEMPLATE_PALETTE: u64 = 16_384u64
+
+/// Maximum compact RLE wire payload size (`512 KiB`).
+pub const MAX_PACKED_WIRE_BYTES: u64 = 512u64 * 1024u64
+
+/// Magic header for compact RLE packed template wire format (`"BG2P"`).
+priv const PACKED_MAGIC: u32 = 0x5032_4742u32
+
+/// Version byte for compact RLE packed template wire format.
+priv const PACKED_VERSION: u8 = 1u8
+
+/// Palette-indexed dense 3D structure in `BlockPos.betweenClosed` order (`z` outer, `y` mid, `x` inner).
+pub struct PackedTemplate {
+    /// Minimum inclusive relative corner (`startpos`).
+    pub min_pos: BlockPos
+    /// Maximum inclusive relative corner (`endpos`).
+    pub max_pos: BlockPos
+    /// Distinct canonical block-state names (`<= MAX_TEMPLATE_PALETTE`).
+    pub palette: Vec<str>
+    /// Palette index per cell in `betweenClosed` order (`len == volume`, or `0` when empty).
+    pub indices: Vec<u32>
+}
+
+/// Decoded clipboard template (BG2 JSON or legacy BG1 JSON).
+pub struct DecodedTemplate {
+    /// Template display name (clamped to `MAX_TEMPLATE_NAME_BYTES`).
+    pub name: str
+    /// Validated `StatePos` entries (`<= MAX_COPY_BLOCKS`).
+    pub blocks: Vec<StatePos>
+    /// `true` when imported from legacy BG1 JSON format.
+    pub from_legacy_bg1: bool
+}
+
+/// Creates an empty `PackedTemplate`.
+pub fn PackedTemplate.empty() -> PackedTemplate {
+    PackedTemplate {
+        min_pos: ZERO_POS,
+        max_pos: ZERO_POS,
+        palette: Vec.new<str>(),
+        indices: Vec.new<u32>(),
+    }
+}
+
+/// Returns `true` when `pt` has no cells.
+@budget(max_heap_allocs: 0)
+pub fn PackedTemplate.is_empty(pt: PackedTemplate) -> bool {
+    pt.indices.is_empty() || pt.palette.is_empty()
+}
+
+/// Packs a `StatePos` slice into a `PackedTemplate` (fills any missing interior cell with `minecraft:air`).
+/// Fails closed (`.None`) if bounds exceed `MAX_COPY_AXIS` / `MAX_COPY_BLOCKS` / `MAX_TEMPLATE_PALETTE`.
+pub fn pack_state_pos_list(list: [StatePos]) -> Option<PackedTemplate> {
+    if list.is_empty() {
+        return .Some(PackedTemplate.empty())
+    }
+    if list.len() > MAX_COPY_BLOCKS { return .None }
+    let min_x: i32 = list[0u64].pos.x
+    let min_y: i32 = list[0u64].pos.y
+    let min_z: i32 = list[0u64].pos.z
+    let max_x: i32 = min_x
+    let max_y: i32 = min_y
+    let max_z: i32 = min_z
+    let i: u64 = 1u64
+    while i < list.len() {
+        let p: BlockPos = list[i].pos
+        if p.x < min_x { min_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.z < min_z { min_z = p.z }
+        if p.x > max_x { max_x = p.x }
+        if p.y > max_y { max_y = p.y }
+        if p.z > max_z { max_z = p.z }
+        i += 1u64
+    }
+    let bx: IntBox = IntBox { min_x, min_y, min_z, max_x, max_y, max_z }
+    let .Ok(vol) = validate_copy_box(bx) else { return .None }
+
+    let palette: Vec<str> = Vec.new<str>()
+    let pal_map: Map<str, u32> = Map.new<str, u32>()
+    let pos_map: Map<BlockPos, u32> = Map.new<BlockPos, u32>()
+    let j: u64 = 0u64
+    while j < list.len() {
+        let st: str = if list[j].state.is_empty() { STATE_AIR } else { list[j].state.clone() }
+        if !is_safe_state_name(st) { return .None }
+        let idx: u32 = match pal_map.lookup(st) {
+            .Some(k) => k,
+            .None => {
+                if palette.len() >= MAX_TEMPLATE_PALETTE { return .None }
+                let k: u32 = palette.len().to_u32()
+                pal_map.insert(st.clone(), k)
+                palette.push(move st)
+                k
+            },
+        }
+        pos_map.insert(list[j].pos, idx)
+        j += 1u64
+    }
+
+    let air_idx_opt: Option<u32> = pal_map.lookup(STATE_AIR)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(vol)
+    let z: i32 = min_z
+    while z <= max_z {
+        let y: i32 = min_y
+        while y <= max_y {
+            let x: i32 = min_x
+            while x <= max_x {
+                match pos_map.lookup(bpos(x, y, z)) {
+                    .Some(k) => indices.push(k),
+                    .None => {
+                        let ak: u32 = match air_idx_opt {
+                            .Some(k) => k,
+                            .None => {
+                                if palette.len() >= MAX_TEMPLATE_PALETTE { return .None }
+                                let k: u32 = palette.len().to_u32()
+                                palette.push(STATE_AIR.clone())
+                                air_idx_opt = .Some(k)
+                                k
+                            },
+                        }
+                        indices.push(ak)
+                    },
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    .Some(PackedTemplate {
+        min_pos: bpos(min_x, min_y, min_z),
+        max_pos: bpos(max_x, max_y, max_z),
+        palette: move palette,
+        indices: move indices,
+    })
+}
+
+/// Unpacks a validated `PackedTemplate` into `Vec<StatePos>` in `betweenClosed` order.
+pub fn unpack_state_pos_list(pt: PackedTemplate) -> Option<Vec<StatePos>> {
+    if pt.indices.is_empty() && pt.palette.is_empty() {
+        return .Some(Vec.new<StatePos>())
+    }
+    if pt.palette.is_empty() || pt.palette.len() > MAX_TEMPLATE_PALETTE { return .None }
+    let bx: IntBox = int_box_from_corners(pt.min_pos, pt.max_pos)
+    let .Ok(vol) = validate_copy_box(bx) else { return .None }
+    if pt.indices.len() != vol { return .None }
+    let out: Vec<StatePos> = Vec.with_capacity<StatePos>(vol)
+    let cursor: u64 = 0u64
+    let z: i32 = bx.min_z
+    while z <= bx.max_z {
+        let y: i32 = bx.min_y
+        while y <= bx.max_y {
+            let x: i32 = bx.min_x
+            while x <= bx.max_x {
+                let pi: u64 = pt.indices[cursor].to_u64()
+                if pi >= pt.palette.len() { return .None }
+                out.push(StatePos {
+                    state: pt.palette[pi].clone(),
+                    pos: bpos(x, y, z),
+                })
+                cursor += 1u64
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    .Some(move out)
+}
+
+/// Encodes `list` into upstream `BG2Data.statePosListToNBTMapArray` SNBT string.
+pub fn encode_bg2_snbt(list: [StatePos]) -> Option<str> {
+    let .Some(pt) = pack_state_pos_list(list) else { return .None }
+    if pt.is_empty() { return .Some("{}") }
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let root: u32 = doc.root
+    let sp: u32 = doc.new_compound()
+    let _ = doc.put_int(sp, "X", pt.min_pos.x)
+    let _ = doc.put_int(sp, "Y", pt.min_pos.y)
+    let _ = doc.put_int(sp, "Z", pt.min_pos.z)
+    let _ = doc.put_child(root, "startpos", sp)
+
+    let ep: u32 = doc.new_compound()
+    let _ = doc.put_int(ep, "X", pt.max_pos.x)
+    let _ = doc.put_int(ep, "Y", pt.max_pos.y)
+    let _ = doc.put_int(ep, "Z", pt.max_pos.z)
+    let _ = doc.put_child(root, "endpos", ep)
+
+    let bsm: u32 = doc.new_list(nbt.TAG_COMPOUND)
+    let i: u64 = 0u64
+    while i < pt.palette.len() {
+        let sn: u32 = state_name_to_nbt(mut doc, pt.palette[i])
+        let _ = doc.list_push(bsm, sn)
+        i += 1u64
+    }
+    let _ = doc.put_child(root, "blockstatemap", bsm)
+
+    let ints: Vec<i32> = Vec.with_capacity<i32>(pt.indices.len())
+    let j: u64 = 0u64
+    while j < pt.indices.len() {
+        ints.push(pt.indices[j].to_i32())
+        j += 1u64
+    }
+    let _ = doc.put_int_array(root, "statelist", ints.view_of())
+    .Some(nbt.to_snbt(doc, root))
+}
+
+priv fn read_nbt_bpos(doc: nbt.NbtDoc, root: u32, key: str) -> Option<BlockPos> {
+    let .Some(cn) = doc.get_field(root, key) else { return .Some(ZERO_POS) }
+    if doc.tag_of(cn) != nbt.TAG_COMPOUND { return .None }
+    let x: i64 = match doc.get_field(cn, "X") { .Some(n) => doc.as_i64(n) ?? 0i64, .None => 0i64 }
+    let y: i64 = match doc.get_field(cn, "Y") { .Some(n) => doc.as_i64(n) ?? 0i64, .None => 0i64 }
+    let z: i64 = match doc.get_field(cn, "Z") { .Some(n) => doc.as_i64(n) ?? 0i64, .None => 0i64 }
+    if x < -30_000_000i64 || x > 30_000_000i64
+        || y < -4096i64 || y > 4096i64
+        || z < -30_000_000i64 || z > 30_000_000i64 {
+        return .None
+    }
+    .Some(bpos(x.to_i32(), y.to_i32(), z.to_i32()))
+}
+
+/// Decodes an upstream `BG2Data` SNBT compound into `Vec<StatePos>` with strict bounds.
+pub fn decode_bg2_snbt(snbt_src: str) -> Option<Vec<StatePos>> {
+    if snbt_src.is_empty() || snbt_src.len() > MAX_TEMPLATE_JSON_BYTES { return .None }
+    let doc: nbt.NbtDoc = match try { nbt.parse_snbt_limited(snbt_src, MAX_TEMPLATE_NBT_DEPTH, MAX_TEMPLATE_NBT_NODES)? } {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let root: u32 = doc.root
+    if doc.tag_of(root) != nbt.TAG_COMPOUND { return .None }
+    let .Some(bsm) = doc.get_field(root, "blockstatemap") else { return .None }
+    let .Some(sl) = doc.get_field(root, "statelist") else { return .None }
+    if doc.tag_of(bsm) != nbt.TAG_LIST || doc.tag_of(sl) != nbt.TAG_INT_ARRAY { return .None }
+    let .Some(start) = read_nbt_bpos(doc, root, "startpos") else { return .None }
+    let .Some(end) = read_nbt_bpos(doc, root, "endpos") else { return .None }
+    let bx: IntBox = int_box_from_corners(start, end)
+    let .Ok(vol) = validate_copy_box(bx) else { return .None }
+
+    let plen: u32 = doc.list_len(bsm)
+    if plen == 0u32 || plen.to_u64() > MAX_TEMPLATE_PALETTE { return .None }
+    let palette: Vec<str> = Vec.with_capacity<str>(plen.to_u64())
+    let i: u32 = 0u32
+    while i < plen {
+        let .Some(en) = doc.list_at(bsm, i) else { return .None }
+        let .Some(sname) = nbt_to_state_name(doc, en) else { return .None }
+        palette.push(move sname)
+        i += 1u32
+    }
+    let .Some(ints) = doc.as_ints(sl) else { return .None }
+    if ints.len() != vol { return .None }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(vol)
+    let j: u64 = 0u64
+    while j < ints.len() {
+        let v: i32 = ints[j]
+        if v < 0i32 || v.to_u64() >= palette.len() { return .None }
+        indices.push(v.to_u32())
+        j += 1u64
+    }
+    unpack_state_pos_list(PackedTemplate {
+        min_pos: bpos(bx.min_x, bx.min_y, bx.min_z),
+        max_pos: bpos(bx.max_x, bx.max_y, bx.max_z),
+        palette: move palette,
+        indices: move indices,
+    })
+}
+
+/// Appends a JSON-escaped quoted string to `out`.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            let hex: str = "0123456789abcdef"
+            out.push_byte(hex.byte(((c >> 4u8) & 0x0Fu8).to_u64()))
+            out.push_byte(hex.byte((c & 0x0Fu8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+/// Encodes a template into upstream-compatible BG2 clipboard JSON (`{name, statePosArrayList, requiredItems}`).
+pub fn encode_template_json(name: str, list: [StatePos]) -> Option<str> {
+    let .Some(snbt) = encode_bg2_snbt(list) else { return .None }
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < list.len() {
+        if !is_air_name(list[i].state) {
+            let base: str = state_base_name(list[i].state)
+            let add: u64 = item_count_for_state_name(list[i].state).to_u64()
+            let cur: u64 = counts.lookup(base) ?? 0u64
+            counts.insert(move base, cur + add)
+        }
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(snbt.len() + 256u64)
+    out.push_str("{\"name\":")
+    let clean_name: str = sanitize_template_name(name)
+    push_json_str(mut out, clean_name)
+    out.push_str(",\"statePosArrayList\":")
+    push_json_str(mut out, snbt)
+    out.push_str(",\"requiredItems\":{")
+    let keys: [str] = counts.keys_view()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        if ki > 0u64 { out.push_byte(',') }
+        push_json_str(mut out, keys[ki])
+        out.push_byte(':')
+        out.push_u64(counts.lookup(keys[ki]) ?? 0u64)
+        ki += 1u64
+    }
+    out.push_str("}}")
+    match try { out.to_str()? } {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+/// Sanitizes a template/redprint name: strips ASCII control chars and clamps to `MAX_TEMPLATE_NAME_BYTES`.
+pub fn sanitize_template_name(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        if raw.len() > MAX_TEMPLATE_NAME_BYTES { MAX_TEMPLATE_NAME_BYTES } else { raw.len() }
+    )
+    let i: u64 = 0u64
+    while i < raw.len() && out.len() < MAX_TEMPLATE_NAME_BYTES {
+        let c: u8 = raw.byte(i)
+        if c >= 0x20u8 && c != 0x7Fu8 {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    let s: str = match try { out.to_str()? } {
+        .Ok(v) => v,
+        .Err(_) => {
+            let cut: u64 = raw.floor_char_boundary(MAX_TEMPLATE_NAME_BYTES)
+            raw[0u64..cut].clone()
+        },
+    }
+    s.trim()
+}
+
+// Minimal strict JSON field extractors (zero recursion, depth-bounded, avoids unbounded allocations).
+@budget(max_heap_allocs: 0)
+priv fn json_skip_ws(src: [u8], pos: u64) -> u64 {
+    let p: u64 = pos
+    while p < src.len() {
+        let c: u8 = src[p]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn json_parse_string(src: [u8], pos: u64, max_out: u64) -> Option<(str, u64)> {
+    let p: u64 = json_skip_ws(src, pos)
+    if p >= src.len() || src[p] != '"' { return .None }
+    p += 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p < src.len() {
+        let c: u8 = src[p]
+        if c == '"' {
+            let s: str = match try { out.to_str()? } {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            return .Some((move s, p + 1u64))
+        }
+        if c < 0x20u8 { return .None }
+        if c == '\\' {
+            p += 1u64
+            if p >= src.len() { return .None }
+            let e: u8 = src[p]
+            if e == '"' { out.push_byte('"') }
+            else if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_byte(8u8) }
+            else if e == 'f' { out.push_byte(12u8) }
+            else if e == 'n' { out.push_byte('\n') }
+            else if e == 'r' { out.push_byte('\r') }
+            else if e == 't' { out.push_byte('\t') }
+            else if e == 'u' {
+                if p + 4u64 >= src.len() { return .None }
+                let .Some(cp) = parse_hex4(src, p + 1u64) else { return .None }
+                p += 4u64
+                if cp < 0x80u32 {
+                    out.push_byte(cp.to_u8())
+                } else if cp < 0x800u32 {
+                    out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+                    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                } else if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+                    return .None
+                } else {
+                    out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+                    out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                }
+            } else {
+                return .None
+            }
+            p += 1u64
+        } else {
+            out.push_byte(c)
+            p += 1u64
+        }
+        if out.len() > max_out { return .None }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_hex4(src: [u8], off: u64) -> Option<u32> {
+    prim.parse_hex_u32(src[off..(off + 4u64)])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn json_skip_value(src: [u8], pos: u64) -> Option<u64> {
+    let p: u64 = json_skip_ws(src, pos)
+    if p >= src.len() { return .None }
+    let c: u8 = src[p]
+    if c == '"' {
+        p += 1u64
+        while p < src.len() {
+            if src[p] == '\\' {
+                p += 2u64
+            } else if src[p] == '"' {
+                return .Some(p + 1u64)
+            } else if src[p] < 0x20u8 {
+                return .None
+            } else {
+                p += 1u64
+            }
+        }
+        return .None
+    }
+    if c == '{' || c == '[' {
+        let depth: u32 = 0u32
+        let in_str: bool = false
+        while p < src.len() {
+            let ch: u8 = src[p]
+            if in_str {
+                if ch == '\\' { p += 2u64; continue }
+                if ch == '"' { in_str = false }
+            } else {
+                if ch == '"' { in_str = true }
+                else if ch == '{' || ch == '[' {
+                    depth += 1u32
+                    if depth > 32u32 { return .None }
+                } else if ch == '}' || ch == ']' {
+                    if depth == 0u32 { return .None }
+                    depth -= 1u32
+                    if depth == 0u32 { return .Some(p + 1u64) }
+                }
+            }
+            p += 1u64
+        }
+        return .None
+    }
+    // Primitive: number, true, false, null.
+    let start: u64 = p
+    while p < src.len() {
+        let ch: u8 = src[p]
+        if ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+            break
+        }
+        p += 1u64
+    }
+    if p == start { return .None }
+    .Some(p)
+}
+
+/// Finds the byte span `(val_start, val_end)` of top-level `key` inside a JSON object at `obj_pos`.
+priv fn json_find_field(src: [u8], obj_pos: u64, key: str) -> Option<(u64, u64)> {
+    let p: u64 = json_skip_ws(src, obj_pos)
+    if p >= src.len() || src[p] != '{' { return .None }
+    p = json_skip_ws(src, p + 1u64)
+    if p < src.len() && src[p] == '}' { return .None }
+    while p < src.len() {
+        let .Some((k, after_k)) = json_parse_string(src, p, 256u64) else { return .None }
+        p = json_skip_ws(src, after_k)
+        if p >= src.len() || src[p] != ':' { return .None }
+        let vs: u64 = json_skip_ws(src, p + 1u64)
+        let .Some(ve) = json_skip_value(src, vs) else { return .None }
+        if k == key {
+            return .Some((vs, ve))
+        }
+        p = json_skip_ws(src, ve)
+        if p >= src.len() { return .None }
+        if src[p] == '}' { return .None }
+        if src[p] != ',' { return .None }
+        p = json_skip_ws(src, p + 1u64)
+    }
+    .None
+}
+
+priv fn json_parse_i32_field(src: [u8], obj_pos: u64, key: str) -> Option<i32> {
+    let .Some((vs, ve)) = json_find_field(src, obj_pos, key) else { return .None }
+    if ve <= vs || ve - vs > 16u64 { return .None }
+    let s: str = match try { std.text.from_utf8_slice(src[vs..ve])? } {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let v_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(v) = v_opt else { return .None }
+    if v < -30_000_000i64 || v > 30_000_000i64 { return .None }
+    .Some(v.to_i32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b64_val(c: u8) -> Option<u8> {
+    if c >= 'A' && c <= 'Z' { return .Some(c - 'A') }
+    if c >= 'a' && c <= 'z' { return .Some(c - 'a' + 26u8) }
+    if c >= '0' && c <= '9' { return .Some(c - '0' + 52u8) }
+    if c == '+' { return .Some(62u8) }
+    if c == '/' { return .Some(63u8) }
+    .None
+}
+
+/// Strict, bounded RFC 4648 base64 decoder (rejects invalid chars, bad padding, and oversized input).
+pub fn base64_decode_bounded(s: str, max_in_bytes: u64) -> Option<Vec<u8>> {
+    if s.is_empty() || s.len() > max_in_bytes { return .None }
+    if (s.len() % 4u64) != 0u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>((s.len() / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c0: u8 = s.byte(i)
+        let c1: u8 = s.byte(i + 1u64)
+        let c2: u8 = s.byte(i + 2u64)
+        let c3: u8 = s.byte(i + 3u64)
+        let .Some(v0) = b64_val(c0) else { return .None }
+        let .Some(v1) = b64_val(c1) else { return .None }
+        let is_last: bool = i + 4u64 == s.len()
+        if c2 == '=' {
+            if !is_last || c3 != '=' { return .None }
+            out.push((v0 << 2u8) | (v1 >> 4u8))
+        } else if c3 == '=' {
+            if !is_last { return .None }
+            let .Some(v2) = b64_val(c2) else { return .None }
+            out.push((v0 << 2u8) | (v1 >> 4u8))
+            out.push((v1 << 4u8) | (v2 >> 2u8))
+        } else {
+            let .Some(v2) = b64_val(c2) else { return .None }
+            let .Some(v3) = b64_val(c3) else { return .None }
+            out.push((v0 << 2u8) | (v1 >> 4u8))
+            out.push((v1 << 4u8) | (v2 >> 2u8))
+            out.push((v2 << 6u8) | v3)
+        }
+        i += 4u64
+    }
+    .Some(move out)
+}
+
+/// Decodes a legacy BG1 packed `long` position (`TemplateJsonRepresentation.posFromLong`).
+@budget(max_heap_allocs: 0)
+pub fn bg1_pos_from_long(raw: i64) -> BlockPos {
+    let u: u64 = raw.to_u64()
+    let x: i32 = ((u >> 24u64) & 0xFFFFu64).to_i32()
+    let y: i32 = ((u >> 16u64) & 0xFFu64).to_i32()
+    let z: i32 = (u & 0xFFFFu64).to_i32()
+    bpos(x, y, z)
+}
+
+/// Decodes a legacy BG1 packed `long` palette index (`TemplateJsonRepresentation.readStateId`).
+@budget(max_heap_allocs: 0)
+pub fn bg1_state_id_from_long(raw: i64) -> u32 {
+    let u: u64 = raw.to_u64()
+    ((u >> 40u64) & 0xFF_FFFFu64).to_u32()
+}
+
+/// Decodes either a BG2 clipboard JSON template or a legacy BG1 base64+gzip NBT template,
+/// enforcing strict byte, depth, node, decompression-bomb, and `100,000`-block bounds.
+pub fn decode_template_json(json: str) -> Option<DecodedTemplate> {
+    if json.is_empty() || json.len() > MAX_TEMPLATE_JSON_BYTES { return .None }
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    let src: [u8] = bytes.view_of()
+    let root_pos: u64 = json_skip_ws(src, 0u64)
+    if root_pos >= src.len() || src[root_pos] != '{' { return .None }
+    let .Some(root_end) = json_skip_value(src, root_pos) else { return .None }
+    if json_skip_ws(src, root_end) != src.len() { return .None }
+
+    // 1. Try BG2 format (`statePosArrayList` present and non-null string).
+    if json_find_field(src, root_pos, "statePosArrayList") is .Some((vs, _ve)) {
+        if src[vs] == '"' {
+            let .Some((snbt_str, _)) = json_parse_string(src, vs, MAX_TEMPLATE_JSON_BYTES) else { return .None }
+            let .Some(blocks) = decode_bg2_snbt(snbt_str) else { return .None }
+            let name: str = match json_find_field(src, root_pos, "name") {
+                .Some((ns, _ne)) => {
+                    if src[ns] == '"' {
+                        match json_parse_string(src, ns, 512u64) {
+                            .Some((raw_n, _)) => sanitize_template_name(raw_n),
+                            .None => return .None,
+                        }
+                    } else {
+                        ""
+                    }
+                },
+                .None => "",
+            }
+            return .Some(DecodedTemplate { name: move name, blocks: move blocks, from_legacy_bg1: false })
+        }
+    }
+
+    // 2. Try legacy BG1 format (`header.bounding_box` + base64 gzipped NBT `body`).
+    let .Some((hs, _he)) = json_find_field(src, root_pos, "header") else { return .None }
+    let .Some((bbs, _bbe)) = json_find_field(src, hs, "bounding_box") else { return .None }
+    let .Some(min_x) = json_parse_i32_field(src, bbs, "min_x") else { return .None }
+    let .Some(min_y) = json_parse_i32_field(src, bbs, "min_y") else { return .None }
+    let .Some(min_z) = json_parse_i32_field(src, bbs, "min_z") else { return .None }
+    let .Some(max_x) = json_parse_i32_field(src, bbs, "max_x") else { return .None }
+    let .Some(max_y) = json_parse_i32_field(src, bbs, "max_y") else { return .None }
+    let .Some(max_z) = json_parse_i32_field(src, bbs, "max_z") else { return .None }
+    let bx: IntBox = int_box_from_corners(bpos(min_x, min_y, min_z), bpos(max_x, max_y, max_z))
+    let .Ok(vol) = validate_copy_box(bx) else { return .None }
+
+    let .Some((bs, _be)) = json_find_field(src, root_pos, "body") else { return .None }
+    let .Some((b64, _)) = json_parse_string(src, bs, MAX_BG1_B64_BYTES) else { return .None }
+    let .Some(comp) = base64_decode_bounded(b64, MAX_BG1_B64_BYTES) else { return .None }
+    // Decompression-bomb guard: cap both absolute uncompressed bytes AND ratio for larger inputs.
+    let ratio_cap: u64 = if comp.len() > 4096u64 {
+        let rc: u64 = comp.len() * MAX_BG1_RATIO
+        if rc < MAX_BG1_UNCOMP_BYTES { rc } else { MAX_BG1_UNCOMP_BYTES }
+    } else {
+        let rc: u64 = comp.len() * MAX_BG1_RATIO
+        if rc < 65_536u64 { 65_536u64 } else if rc < MAX_BG1_UNCOMP_BYTES { rc } else { MAX_BG1_UNCOMP_BYTES }
+    }
+    let doc: nbt.NbtDoc = match try {
+        nbt.decode_nbt_auto(comp.view_of(), ratio_cap, MAX_TEMPLATE_NBT_DEPTH, MAX_TEMPLATE_NBT_NODES)?
+    } {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let root: u32 = doc.root
+    let .Some(pos_list) = doc.get_field(root, "pos") else { return .None }
+    let .Some(data_list) = doc.get_field(root, "data") else { return .None }
+    if doc.tag_of(pos_list) != nbt.TAG_LIST || doc.tag_of(data_list) != nbt.TAG_LIST { return .None }
+    let dlen: u32 = doc.list_len(data_list)
+    if dlen.to_u64() > MAX_TEMPLATE_PALETTE { return .None }
+    let palette: Vec<str> = Vec.with_capacity<str>(dlen.to_u64())
+    let di: u32 = 0u32
+    while di < dlen {
+        let .Some(entry) = doc.list_at(data_list, di) else { return .None }
+        let .Some(st_node) = doc.get_field(entry, "state") else { return .None }
+        let .Some(sname) = nbt_to_state_name(doc, st_node) else { return .None }
+        palette.push(move sname)
+        di += 1u32
+    }
+    let plen: u32 = doc.list_len(pos_list)
+    if plen.to_u64() > MAX_COPY_BLOCKS { return .None }
+    let placed: Map<BlockPos, u32> = Map.new<BlockPos, u32>()
+    let pi: u32 = 0u32
+    while pi < plen {
+        let .Some(ln) = doc.list_at(pos_list, pi) else { return .None }
+        let .Some(lv) = doc.as_i64(ln) else { return .None }
+        let p: BlockPos = bg1_pos_from_long(lv)
+        let sid: u32 = bg1_state_id_from_long(lv)
+        if sid.to_u64() >= palette.len() { return .None }
+        placed.insert(p, sid)
+        pi += 1u32
+    }
+    let blocks: Vec<StatePos> = Vec.with_capacity<StatePos>(vol)
+    let z: i32 = bx.min_z
+    while z <= bx.max_z {
+        let y: i32 = bx.min_y
+        while y <= bx.max_y {
+            let x: i32 = bx.min_x
+            while x <= bx.max_x {
+                let p: BlockPos = bpos(x, y, z)
+                let st: str = match placed.lookup(p) {
+                    .Some(sid) => palette[sid.to_u64()].clone(),
+                    .None => STATE_AIR,
+                }
+                blocks.push(StatePos { state: move st, pos: p })
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    .Some(DecodedTemplate { name: "", blocks: move blocks, from_legacy_bg1: true })
+}
+
+/// Replaces every occurrence of `source_state` with `target_state` inside `list` (mirrors `Template.replaceBlocks`).
+pub fn replace_template_blocks(mut list: Vec<StatePos>, source_state: str, target_state: str) -> u64 {
+    let changed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].state == source_state {
+            list[i].state = target_state.clone()
+            changed += 1u64
+        }
+        i += 1u64
+    }
+    changed
+}
+
+/// Encodes `list` into compact RLE binary bytes (`BG2P` v1) for network sync and world saves.
+pub fn encode_packed_wire(list: [StatePos]) -> Option<Vec<u8>> {
+    let .Some(pt) = pack_state_pos_list(list) else { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + pt.palette.len() * 24u64 + pt.indices.len())
+    out.push_u32_le(PACKED_MAGIC)
+    out.push_byte(PACKED_VERSION)
+    if pt.is_empty() {
+        out.push_byte(0u8) // empty flag
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    out.push_byte(1u8) // non-empty
+    out.push_u32_le(pt.min_pos.x.to_u32())
+    out.push_u32_le(pt.min_pos.y.to_u32())
+    out.push_u32_le(pt.min_pos.z.to_u32())
+    out.push_u32_le(pt.max_pos.x.to_u32())
+    out.push_u32_le(pt.max_pos.y.to_u32())
+    out.push_u32_le(pt.max_pos.z.to_u32())
+    out.push_u16_le(pt.palette.len().to_u16())
+    let i: u64 = 0u64
+    while i < pt.palette.len() {
+        let s: str = pt.palette[i].clone()
+        if s.len() > MAX_STATE_NAME_BYTES { return .None }
+        out.push_u16_le(s.len().to_u16())
+        out.push_str(s)
+        i += 1u64
+    }
+    // RLE pairs: (palette_idx: u16 LE, run_len: u16 LE, 1..=65535).
+    let runs_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let run_count: u32 = 0u32
+    let k: u64 = 0u64
+    while k < pt.indices.len() {
+        let val: u32 = pt.indices[k]
+        let rlen: u32 = 1u32
+        while k + rlen.to_u64() < pt.indices.len()
+            && pt.indices[k + rlen.to_u64()] == val
+            && rlen < 65_535u32 {
+            rlen += 1u32
+        }
+        runs_buf.push_u16_le(val.to_u16())
+        runs_buf.push_u16_le(rlen.to_u16())
+        run_count += 1u32
+        k += rlen.to_u64()
+    }
+    out.push_u32_le(run_count)
+    out.push_bytes(runs_buf.view_of())
+    if out.len() > MAX_PACKED_WIRE_BYTES { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Decodes compact RLE binary bytes (`BG2P` v1) into `Vec<StatePos>` with strict bounds.
+pub fn decode_packed_wire(raw: [u8]) -> Option<Vec<StatePos>> {
+    if raw.len() < 6u64 || raw.len() > MAX_PACKED_WIRE_BYTES { return .None }
+    if wire.get_u32_le(raw, 0u64) != PACKED_MAGIC { return .None }
+    if raw[4u64] != PACKED_VERSION { return .None }
+    let kind: u8 = raw[5u64]
+    if kind == 0u8 {
+        if raw.len() != 6u64 { return .None }
+        return .Some(Vec.new<StatePos>())
+    }
+    if kind != 1u8 || raw.len() < 36u64 { return .None }
+    let min_pos: BlockPos = bpos(wire.get_i32_le(raw, 6u64), wire.get_i32_le(raw, 10u64), wire.get_i32_le(raw, 14u64))
+    let max_pos: BlockPos = bpos(wire.get_i32_le(raw, 18u64), wire.get_i32_le(raw, 22u64), wire.get_i32_le(raw, 26u64))
+    let bx: IntBox = int_box_from_corners(min_pos, max_pos)
+    let .Ok(vol) = validate_copy_box(bx) else { return .None }
+    let plen: u64 = wire.get_u16_le(raw, 30u64).to_u64()
+    if plen == 0u64 || plen > MAX_TEMPLATE_PALETTE { return .None }
+    let off: u64 = 32u64
+    let palette: Vec<str> = Vec.with_capacity<str>(plen)
+    let i: u64 = 0u64
+    while i < plen {
+        if off + 2u64 > raw.len() { return .None }
+        let slen: u64 = wire.get_u16_le(raw, off).to_u64()
+        off += 2u64
+        if slen == 0u64 || slen > MAX_STATE_NAME_BYTES || off + slen > raw.len() { return .None }
+        let s: str = match try { std.text.from_utf8_slice(raw[off..(off + slen)])? } {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if !is_safe_state_name(s) { return .None }
+        palette.push(move s)
+        off += slen
+        i += 1u64
+    }
+    if off + 4u64 > raw.len() { return .None }
+    let run_count: u64 = wire.get_u32_le(raw, off).to_u64()
+    off += 4u64
+    if run_count > vol || off + run_count * 4u64 != raw.len() { return .None }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(vol)
+    let ri: u64 = 0u64
+    while ri < run_count {
+        let val: u32 = wire.get_u16_le(raw, off).to_u32()
+        let rlen: u64 = wire.get_u16_le(raw, off + 2u64).to_u64()
+        off += 4u64
+        if rlen == 0u64 || val.to_u64() >= palette.len() || indices.len() + rlen > vol {
+            return .None
+        }
+        let c: u64 = 0u64
+        while c < rlen {
+            indices.push(val)
+            c += 1u64
+        }
+        ri += 1u64
+    }
+    if indices.len() != vol { return .None }
+    unpack_state_pos_list(PackedTemplate {
+        min_pos: bpos(bx.min_x, bx.min_y, bx.min_z),
+        max_pos: bpos(bx.max_x, bx.max_y, bx.max_z),
+        palette: move palette,
+        indices: move indices,
+    })
+}
