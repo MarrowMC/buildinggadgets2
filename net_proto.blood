@@ -799,3 +799,42 @@ pub fn send_copy_data_to_player(
     }
     true
 }
+
+/// Sends a decoded clipboard template to the server as 1 or more ordered `C2sPacket.SendPasteChunk` frames.
+pub fn send_paste_data_to_server(
+    pos: DimPos,
+    copy_uuid: Uuid128,
+    name: str,
+    list: [StatePos],
+) -> bool needs { marrow.Net } {
+    if list.is_empty() { return false }
+    let .Some(pw) = encode_packed_wire(list) else { return false }
+    let total_u64: u64 = (pw.len() + COPY_CHUNK_BYTES - 1u64) / COPY_CHUNK_BYTES
+    let total: u16 = if total_u64 == 0u64 {
+        1u16
+    } else if total_u64 > COPY_MAX_CHUNKS.to_u64() {
+        return false
+    } else {
+        total_u64.to_u16()
+    }
+    let ci: u16 = 0u16
+    while ci < total {
+        let s: u64 = ci.to_u64() * COPY_CHUNK_BYTES
+        let e: u64 = if s + COPY_CHUNK_BYTES > pw.len() { pw.len() } else { s + COPY_CHUNK_BYTES }
+        let chunk: Vec<u8> = Vec.with_capacity<u8>(e - s)
+        let k: u64 = s
+        while k < e { chunk.push(pw[k]); k += 1u64 }
+        let nm: str = if ci == 0u16 { name.clone() } else { "" }
+        let ok: bool = send_c2s(.SendPasteChunk {
+            pos,
+            copy_uuid,
+            chunk_idx: ci,
+            chunk_total: total,
+            name: move nm,
+            data: move chunk,
+        })
+        if !ok { return false }
+        ci += 1u16
+    }
+    true
+}

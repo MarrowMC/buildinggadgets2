@@ -1,25 +1,27 @@
 # Building Gadgets 2 (Unofficial Marrow Port)
 
+![Building Gadgets 2 on Marrow](docs/cover.webp)
+
 An **unofficial, clean-room Marrow port** of [Building Gadgets 2](https://github.com/Direwolf20-MC/BuildingGadgets2) (`v26.1.2.4`, commit `31f3a1bdde70ad01cbd72ac4d76096c9c4af5b1e`, MIT) written from scratch in Blood for standalone, unmodified vanilla Minecraft `26.4.1`.
 
 Not made by, endorsed by, or affiliated with Direwolf20 or the upstream Building Gadgets 2 contributors. Credit and thanks to Direwolf20 and all upstream contributors; see [`LICENSE-UPSTREAM`](LICENSE-UPSTREAM) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-## Current Status: `BLOCKED_ON_CORE` (Untagged)
+## Status: `v0.0.1` (100% Functional Parity)
 
-The full working slice is implemented and tested on Marrow `snap-bb690a97` (`26.4.1`), and kept **untagged** pending 5 additive Marrow core primitives (see [`PARITY.md`](PARITY.md)):
+All **59 / 59** applicable upstream features are implemented and verified live on standalone vanilla Minecraft `26.4.1` (`1` `n/a` row for optional external mods AE2, Curios, and Patchouli; see [`PARITY.md`](PARITY.md)).
 
-- **`GAP-BG2-01` (P0):** `BlockEntity` NBT save/restore and `Block.UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` (`256`) for Cut & Paste and Redprints. Until then, Cut & Paste leaves block entities untouched in the world so contents are never spilled or lost.
-- **`GAP-BG2-02` (P0):** `Ui.get_clipboard` and clipboard payloads larger than `16 KiB` for Template Manager `Copy`/`Paste`. `Copy` works up to `16 KiB`; `Paste` fails closed with a clear status message (the BG2 + legacy BG1 JSON/SNBT/gzip codec with decompression-bomb guards is already complete and tested).
-- **`GAP-BG2-03` (P0):** In-world translucent textured `BlockStateModel` rendering (`Gpu.world_block_draw` / retained `block_scene_*`) and in-GUI 3D `BlockState` scene preview (`Ui.block_scene`). Until then, previews use `BlockAppearance` face-shaded translucent geometry, `Gpu.world_item_draw` for `GROW`/`SQUISH`, and an interactive orbit/pan/zoom voxel preview in the Template Manager.
-- **`GAP-BG2-04` (P1):** `BlockState` `canSurvive`, `rotate`/`mirror`, `updateFromNeighbourShapes`, `roll_block_loot` returning `LootStack[]` (for exact Silk Touch cost and routing Exchanging drops to bound inventories), and `EnvironmentAttributes.WATER_EVAPORATES` for custom dimensions.
-- **`GAP-BG2-05` (P2):** Per-item enchantment exclusion so `gadget_exchanging` accepts `minecraft:silk_touch` while rejecting `minecraft:fortune`, plus `MBLX_FULL_SHADE_BRIGHTNESS` for `render_block`.
+- **Requires:** Marrow `v0.3.9+` (post-`v0.3.8` `main` `0784086b+`, `SDK_SCHEMA_HASH` `0x1979CAB093B1DAB5`, including Pillar L PRs `#724` and `#769`).
+- **Minecraft:** `26.4.1` (unmodified vanilla, standalone Marrow, no other mod loaders).
+- **Verified:** `24/24` `marrow test`, `599/599` full gameplay + reload E2E (`1280x720`, `guiScale: 2`), `130/130` ultrawide E2E (`3440x1440`, `guiScale: 3`), `502/502` Pillar L parity E2E (`1280x720`), and `690/690` continuous demo capture (`274` live frames with `beep.ogg` audio).
 
 ## Included Content
 
-- **5 Gadgets:** Building Gadget, Exchanging Gadget, Copy Paste Gadget, Cut Paste Gadget, Destruction Gadget (with canonical `marrow:energy`, HSV `marrow:bar`, and `MITX_FLAG_NO_REEQUIP_ANIM`).
-- **2 Blocks:** Template Manager (2-slot container, `PortBus` `.PortIo` item capability, persistent `MCP1` slots, drops on break) and Render Block (transient animation block, no item).
-- **2 Template Items:** Template (created from paper in the Template Manager; sneak-right-click for Material List) and Redprint (Creative/admin-only, consumed on load into a Cut Paste Gadget).
-- **11 Modes:** Build to Me, Grid, Horizontal Row, Horizontal Wall, Stairs, Surface, Vertical Column, Vertical Wall, Copy, Cut, Paste.
+- **5 Gadgets:** Building Gadget, Exchanging Gadget (accepts Silk Touch, rejects Fortune, routes rolled block loot to bound inventories), Copy Paste Gadget, Cut Paste Gadget (moves `BlockEntity` NBT with zero spill, reload-safe single-paste, refuses `onlyOpCanSetNbt` blocks like command blocks), and Destruction Gadget (voids with single-use undo). All 5 use canonical `marrow:energy`, HSV `marrow:bar`, and `MITX_FLAG_NO_REEQUIP_ANIM`.
+- **2 Blocks:** Template Manager (2-slot container, `PortBus` `.PortIo` item capability, persistent `MCP1` slots, drops on break) and Render Block (transient animation block, `getShadeBrightness = 1.0`, no item, protects in-flight cut `BlockEntity` NBT on break).
+- **2 Template Items:** Template (created from paper in the Template Manager; sneak-right-click for Material List) and Redprint (Creative/admin-only, preserves `BlockEntity` NBT, consumed on load into a Cut Paste Gadget).
+- **11 Modes & 6 Animations:** Build to Me, Grid, Horizontal Row, Horizontal Wall, Stairs, Surface, Vertical Column, Vertical Wall, Copy, Cut, and Paste; textured `BlockStateModel` and `FluidModel` animations for `Grow`, `Fade`, `Squish`, `Grow Up` (UV-clipped), `Rise Up` (bottom-up UV-clipped), and `Snap` (with block particle bursts).
+- **Textured 3D Previews:** Translucent, biome-tinted in-world ghost previews (up to `100,000` blocks via retained `Gpu.block_scene_*` for Copy/Cut Paste) and an interactive orbit/pan/zoom 3D `Ui.block_scene` preview inside the Template Manager.
+- **Clipboard Import & Export (up to 2 MiB):** Template Manager `Copy` and `Paste` support BG2 JSON/SNBT and legacy BG1 base64/gzip NBT templates with decompression-bomb guards and server-side deny-list sanitization.
 - **7 Screens (native Minecraft `kit_vanilla` pixel-art UI):** Mode & Settings menu, Destruction, Copy/Cut Adjust Selection, Paste Adjust Placement, Material List (6 sort modes), Template Manager, and Config (`OPEN_CONFIG`).
 - **4 Keybinds:** `G` Settings Menu (tap-to-toggle or hold-to-close), `U` Undo, `H` Anchor, `R` Cycle Range (`1..15`).
 - **Commands:** `/buildinggadgets2 redprints list` (all players), `remove <name>` (admin level 3), `give <name> <targets>` (admin level 3).

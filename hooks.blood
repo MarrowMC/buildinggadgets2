@@ -209,12 +209,14 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                 pos: dp, removed: true, draw_size: 0u8, render_type: .Grow, shrinking: false, state_id: 0u32,
             })
             let creative: bool = (ev.flags & HK_EV_CREATIVE) != 0u32
-            if rb.drop_on_break && !creative && !is_air_name(rb.target_state) {
+            if !rb.te_nbt.is_empty() && !is_air_name(rb.target_state) {
+                // Never void a cut BlockEntity's contents when its animating RenderBlock is broken:
+                // cancel the break and immediately materialize the target block with its NBT restored.
+                marrow.Core.cancel_event()
+                finalize_render_block(mut sl[0u64].catalog, dp, rb)
+            } else if rb.drop_on_break && !creative && !is_air_name(rb.target_state) {
                 if sl[0u64].catalog.state_id(rb.target_state) is .Some(tid) {
-                    let ih: u64 = sl[0u64].catalog.item_for_state(tid)
-                    let cnt: u32 = item_count_for_state_name(rb.target_state)
-                    let c: marrow.Vec3d = marrow.Vec3d { x: dp.x.to_f64() + 0.5f64, y: dp.y.to_f64() + 0.5f64, z: dp.z.to_f64() + 0.5f64 }
-                    drop_stack_at(dp.dim, c, ih, 0u32, cnt, 10i32)
+                    drop_render_block_target(mut sl[0u64].catalog, dp, tid, rb.target_state, 10i32)
                 }
             }
             sl[0u64].server.world.dirty = true
@@ -497,7 +499,7 @@ pub fn dispatch_c2s(
                         cut_and_store(mut srv, pctx, slot, stack, mut gd)
                     }
                 },
-                .Rotate => handle_rotate(mut srv, player_id, slot, kind, stack),
+                .Rotate => handle_rotate(mut srv, mut cat, player_id, slot, kind, stack),
                 .ModeSwitch { mode, rotate } => {
                     let gd: GadgetData = read_gadget_live(stack_meta_id(stack))
                     if rotate {
@@ -807,7 +809,7 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.World
 }
 
 /// Client 2D HUD/screen hook.
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     hk_draw_hud(mut sl[0u64])
@@ -845,6 +847,6 @@ priv fn hk_render_world(mut ls: LiveState) needs { marrow.Gpu, marrow.WorldRead,
     ls.client.pending_copy_req = req
 }
 
-priv fn hk_draw_hud(mut ls: LiveState) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+priv fn hk_draw_hud(mut ls: LiveState) needs { marrow.Ui, marrow.Gpu, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
     draw_active_screen(mut ls.client, mut ls.catalog)
 }

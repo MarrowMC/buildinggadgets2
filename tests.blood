@@ -18,6 +18,10 @@ priv const T_DOOR: u32 = 11u32
 priv const T_LOG_X: u32 = 12u32
 priv const T_LOG_Z: u32 = 13u32
 priv const T_TM: u32 = 14u32
+priv const T_CMD_BLK: u32 = 15u32
+priv const T_TORCH: u32 = 16u32
+priv const T_CHEST_LEFT: u32 = 17u32
+priv const T_CHEST_SINGLE: u32 = 18u32
 
 priv const BG1_VALID_B64: str = "H4sIAAAAAAACCuNiYOBkYElJLEnkYmBgYORiYC0uSSxJ5WBg8UvMTWXgz83MS00uSkwrsSouyc9LBalmLsgvZgEqZmJAAowgEgBzAWG4TQAAAA=="
 priv const BG1_BOMB_B64: str = "H4sIAAAAAAACCu3BIQEAAAACILP/B5v9ADQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAG/BEe1SAAAEAA=="
@@ -71,6 +75,14 @@ priv fn t_setup_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     t_reg(sim, T_LOG_X, "minecraft:oak_log[axis=x]", "minecraft:oak_log", "minecraft:oak_log", false, k, 2.0f32, cube)
     t_reg(sim, T_LOG_Z, "minecraft:oak_log[axis=z]", "minecraft:oak_log", "minecraft:oak_log", true, k, 2.0f32, cube)
     t_reg(sim, T_TM, "buildinggadgets2:template_manager", "buildinggadgets2:template_manager", "buildinggadgets2:template_manager", true, k, 2.0f32, cube)
+    t_reg(sim, T_CMD_BLK, "minecraft:command_block", "minecraft:command_block", "minecraft:command_block", true, k | marrow.BLOCK_ENTITY, 2.5f32, cube)
+    t_reg(sim, T_TORCH, "minecraft:torch", "minecraft:torch", "minecraft:torch", true, k, 0.0f32, none)
+    t_reg(sim, T_CHEST_LEFT, "minecraft:chest[facing=north,type=left,waterlogged=false]", "minecraft:chest", "minecraft:chest", false, k | marrow.BLOCK_ENTITY, 2.5f32, cube)
+    t_reg(sim, T_CHEST_SINGLE, "minecraft:chest[facing=north,type=single,waterlogged=false]", "minecraft:chest", "minecraft:chest", false, k | marrow.BLOCK_ENTITY, 2.5f32, cube)
+
+    marrow.sim_set_block_state_transform(sim, T_LOG_X, marrow.BLOCK_ROT_CW_90, marrow.BLOCK_MIRROR_NONE, T_LOG_Z)
+    marrow.sim_set_block_state_transform(sim, T_LOG_Z, marrow.BLOCK_ROT_CW_90, marrow.BLOCK_MIRROR_NONE, T_LOG_X)
+    marrow.sim_set_block_update_shape(sim, T_CHEST_LEFT, T_CHEST_SINGLE)
 
     marrow.sim_add_tag(sim, id_hash_str(TAG_BG2_DENY), resource.key_from_bits(id_hash_str("minecraft:bedrock")))
     marrow.sim_add_tag(sim, id_hash_str(TAG_BG2_DENY), resource.key_from_bits(id_hash_str("minecraft:oak_door")))
@@ -141,6 +153,12 @@ test "content_pack_registers_exact_bg2_counts" {
     assert content.count_of(raw.view_of(), content.TBL_KEYBIND) == 4u32
     let .Ok { value: view } = content.ContentPackView.open(raw.view_of()) else { assert false; return }
     assert view.item_bar_count() == 5u32
+    let .Some(rb_ex) = content.find_block_extras_by_hash(raw.view_of(), bg2_hash(BLK_RENDER_BLOCK)) else {
+        assert false
+        return
+    }
+    assert (rb_ex.flags & content.MBLX_FULL_SHADE_BRIGHTNESS) != 0u32
+    assert (rb_ex.flags & content.MBLX_PROPAGATES_SKYLIGHT) != 0u32
 }
 
 test "hot_paths_zero_heap_allocs" {
@@ -521,22 +539,28 @@ test "simhost_building_energy_renderblock_undo_and_antidupe" {
     marrow.sim_close(move sim)
 }
 
-test "simhost_cut_paste_be_refusal_and_single_paste_conservation" {
+test "simhost_cut_paste_be_nbt_move_op_refusal_and_single_paste" {
     let sim = marrow.sim_new()
     t_setup_sim(sim)
     let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    // Minimal named-root binary NBT tag bytes representing a filled chest and an op-only command block.
+    let chest_nbt: [u8; 12] = [0x0Au8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x01u8, 0x78u8, 0x00u8, 0x00u8, 0x00u8, 0x2Au8, 0x00u8]
+    let op_nbt: [u8; 4] = [0x0Au8, 0x00u8, 0x00u8, 0x00u8]
+    marrow.sim_set_block_entity_nbt(sim, 0i32, 3i32, 64i32, 2i32, false, chest_nbt)
+    marrow.sim_set_block_entity_nbt(sim, 0i32, 5i32, 64i32, 2i32, true, op_nbt)
     provide { marrow.SimHost(sim) } {
         let srv: ServerState = ServerState.new()
         let cat: BlockCatalog = BlockCatalog.new()
         marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 2i32, T_STONE)
-        marrow.WorldWrite.set_block(0i32, 3i32, 64i32, 2i32, T_CHEST) // BE -> MUST stay untouched (GAP-BG2-01)!
+        marrow.WorldWrite.set_block(0i32, 3i32, 64i32, 2i32, T_CHEST)   // regular BE -> cut & restored with NBT!
         marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 2i32, T_BEDROCK) // unbreakable -> stays!
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 2i32, T_CMD_BLK) // onlyOpCanSetNbt -> fails closed, stays!
         marrow.WorldWrite.set_block(0i32, 10i32, 63i32, 2i32, T_DIRT)
 
         let gd: GadgetData = GadgetData.default()
         gd.energy = 10_000i32
         gd.copy_start = bpos(2i32, 64i32, 2i32)
-        gd.copy_end = bpos(4i32, 64i32, 2i32)
+        gd.copy_end = bpos(5i32, 64i32, 2i32)
         let m0: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_CUT_PASTE) ?? 0u32
         assert m0 != 0u32
         let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_cut_paste", 1i64, m0))
@@ -549,8 +573,14 @@ test "simhost_cut_paste_be_refusal_and_single_paste_conservation" {
         cut_and_store(mut srv, pctx, 0u16, s0, mut gd)
         let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
         assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 2i32) == T_AIR
-        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 2i32) == T_CHEST
+        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 2i32) == T_AIR
         assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 2i32) == T_BEDROCK
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 2i32) == T_CMD_BLK
+
+        // Simulate full world save/reload while the cut chest + NBT are held inside the gadget.
+        let .Some(saved) = encode_world_data(srv.world) else { assert false; return }
+        let .Some(reloaded) = decode_world_data(saved.view_of()) else { assert false; return }
+        srv.world = move reloaded
 
         // Paste at (10, 64, 2) (anchored on (10, 63, 2)).
         let gd2: GadgetData = read_gadget_live(stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)))
@@ -563,7 +593,13 @@ test "simhost_cut_paste_be_refusal_and_single_paste_conservation" {
         handle_gadget_use(mut srv, mut cat, pctx, 0u16, .CutPaste, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
         let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
         assert marrow.WorldRead.get_block(0i32, 10i32, 64i32, 2i32) == T_STONE
+        assert marrow.WorldRead.get_block(0i32, 11i32, 64i32, 2i32) == T_CHEST
+        assert marrow.WorldRead.get_block(0i32, 12i32, 64i32, 2i32) == T_AIR
+        assert marrow.WorldRead.get_block(0i32, 13i32, 64i32, 2i32) == T_AIR
+        let .Some(got_nbt) = read_block_entity_nbt(0i32, bpos(11i32, 64i32, 2i32)) else { assert false; return }
+        assert got_nbt.len() == 12u64 && got_nbt[10u64] == 0x2Au8
         assert !srv.world.copy_map.contains(gd2.uuid)
+        assert !srv.world.te_map.contains(gd2.uuid)
 
         // Attempt second paste with a cloned gadget UUID -> MUST NOT dupe!
         gd2.anchor_pos = bpos(14i32, 63i32, 2i32)
@@ -574,6 +610,7 @@ test "simhost_cut_paste_be_refusal_and_single_paste_conservation" {
         handle_gadget_use(mut srv, mut cat, pctx, 0u16, .CutPaste, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
         let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
         assert marrow.WorldRead.get_block(0i32, 14i32, 64i32, 2i32) == T_AIR
+        assert marrow.WorldRead.get_block(0i32, 15i32, 64i32, 2i32) == T_AIR
     }
     marrow.sim_close(move sim)
 }
@@ -862,7 +899,7 @@ test "simhost_copy_paste_rotate_and_relative_offset" {
         let _ = marrow.WorldWrite.set_player_slot(1u32, 1u16, t_stack("minecraft:oak_log", 4i64, 0u32))
 
         // Rotate 90 CW: (1,0,0) -> (0,0,1), axis=x -> axis=z.
-        handle_rotate(mut srv, 1u32, 0u16, .CopyPaste, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        handle_rotate(mut srv, mut cat, 1u32, 0u16, .CopyPaste, marrow.WorldRead.player_slot_get(1u32, 0u16))
         let gd2: GadgetData = read_gadget_live(stack_meta_id(marrow.WorldRead.player_slot_get(1u32, 0u16)))
         gd2.set_mode(.CopyPaste, .Paste)
         gd2.relative_paste = bpos(0i32, 1i32, 0i32)
@@ -1043,6 +1080,282 @@ test "simhost_tm_save_load_and_redprint_mismatch_refusal" {
         let loaded_cut: GadgetData = read_gadget_data_from_mcp1(tm4.slot0.mcp1.view_of())
         assert !uuid_is_nil(loaded_cut.copy_uuid)
         assert srv.world.te_map.contains(loaded_cut.uuid)
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_renderblock_break_preserves_cut_be_nbt_and_redprint_te" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let dp: DimPos = dpos(0i32, 4i32, 64i32, 4i32)
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 4i32, T_RENDER_BLK)
+        let nbt: Vec<u8> = Vec.new<u8>()
+        nbt.push(0x0Au8); nbt.push(0x00u8); nbt.push(0x00u8); nbt.push(0x55u8); nbt.push(0x00u8)
+        let rb: RenderBlockState = RenderBlockState.new(STATE_AIR, "minecraft:chest[facing=north,type=left,waterlogged=false]", .Grow, true)
+        rb.te_nbt = move nbt
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            sl[0u64].server.world.render_blocks.insert(dp, move rb)
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        }
+        // Breaking an animating RenderBlock holding cut BE NBT must cancel and materialize it (with update_shape + NBT!).
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.dim = 0i32; ev.x = 4i32; ev.y = 64i32; ev.z = 4i32
+        ev.block_hash = bg2_hash(BLK_RENDER_BLOCK)
+        marrow.sim_set_event_context(sim, ev)
+        on_block_break()
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == T_CHEST_SINGLE
+        let .Some(restored) = read_block_entity_nbt(0i32, bpos(4i32, 64i32, 4i32)) else { assert false; return }
+        assert restored.len() == 5u64 && restored[3u64] == 0x55u8
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_clipboard_large_roundtrip_and_denial" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    provide { marrow.SimHost(sim) } {
+        // Build a > 16 KiB real BG2 template JSON (18x18 checkerboard * 28 layers = 9,072 blocks).
+        let blocks: Vec<StatePos> = Vec.with_capacity<StatePos>(9072u64)
+        let y: i32 = 0i32
+        while y < 28i32 {
+            let z: i32 = 0i32
+            while z < 18i32 {
+                let x: i32 = 0i32
+                while x < 18i32 {
+                    let st: str = if ((x + y + z) & 1i32) == 0i32 { "minecraft:stone" } else { "minecraft:cobblestone" }
+                    blocks.push(StatePos { state: st, pos: bpos(x, y, z) })
+                    x += 1i32
+                }
+                z += 1i32
+            }
+            y += 1i32
+        }
+        let .Some(json) = encode_template_json("BigGrid", blocks.view_of()) else { assert false; return }
+        assert json.len() > 16_384u64
+        assert marrow.Ui.set_clipboard_large(json)
+        let .Ok(back) = read_clipboard_large() else { assert false; return }
+        assert back.len() == json.len()
+        let .Some(dt) = decode_template_json(back) else { assert false; return }
+        assert dt.name == "BigGrid" && dt.blocks.len() == 9072u64
+
+        // Multi-chunk > 256 KiB clipboard roundtrip (300,000 ASCII bytes).
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300_000u64)
+        let i: u64 = 0u64
+        while i < 300_000u64 {
+            big.push_byte((65u64 + (i % 26u64)).to_u8())
+            i += 1u64
+        }
+        let big_s: str = big.to_str() ?? ""
+        assert big_s.len() == 300_000u64
+        assert marrow.Ui.set_clipboard_large(big_s)
+        let .Ok(big_back) = read_clipboard_large() else { assert false; return }
+        assert big_back.len() == 300_000u64
+        let bb: [u8] = big_back
+        assert bb[0u64] == 65u8 && bb[262_144u64] == (65u64 + (262_144u64 % 26u64)).to_u8()
+        assert bb[299_999u64] == (65u64 + (299_999u64 % 26u64)).to_u8()
+
+        // Denial when no active MarrowScreen is open.
+        marrow.sim_set_clipboard_read_allowed(sim, false)
+        match read_clipboard_large() {
+            .Err(code) => assert code == marrow.CLIPBOARD_ERR_DENIED,
+            .Ok(_) => assert false,
+        }
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_can_survive_retry_update_shape_and_custom_evap" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let ok_mask: u32 = marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_CAN_SURVIVE
+    let no_surv: u32 = marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_LOADED
+    let evap_mask: u32 = ok_mask | marrow.BLOCK_CHECK_WATER_EVAPORATES
+    // Block torch at (0,64,5) initially; mark (6,64,5) as custom-dimension WATER_EVAPORATES.
+    marrow.sim_set_block_can_survive(sim, 0i32, 0i32, 64i32, 5i32, T_TORCH, no_surv)
+    marrow.sim_set_block_can_survive(sim, 0i32, 6i32, 64i32, 5i32, T_WATER_SRC, evap_mask)
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        assert !state_can_survive_at(0i32, bpos(0i32, 64i32, 5i32), T_TORCH)
+        assert water_evaporates_at(0i32, bpos(6i32, 64i32, 5i32), T_WATER_SRC)
+
+        // CopyPaste job retries torch once; if support becomes valid on tick 2, it places!
+        let items: Vec<StatePos> = Vec.new<StatePos>()
+        items.push(StatePos { state: "minecraft:torch", pos: bpos(0i32, 64i32, 5i32) })
+        items.push(StatePos { state: "minecraft:stone", pos: bpos(0i32, 63i32, 5i32) })
+        srv.world.jobs.push(BuildJob {
+            build_uuid: srv_next_uuid(mut srv),
+            gadget_uuid: srv_next_uuid(mut srv),
+            gadget_kind: .CopyPaste,
+            player_id: 1u32,
+            dim: 0i32,
+            build_type: .Build,
+            render_type: .Grow,
+            original_size: 2u64,
+            cursor: 0u64,
+            items: move items,
+            pos_is_world: true,
+            looking_at: ZERO_POS,
+            cut_start: ZERO_POS,
+            need_items: false,
+            return_items: false,
+            is_undo: false,
+            is_cut_paste: false,
+            started_creative: true,
+            has_silk_touch: false,
+            tool_slot: 0u16,
+            tool_item_hash: 0u64,
+            tool_meta_id: 0u32,
+            has_bound: false,
+            bound_pos: dpos(0i32, 0i32, 0i32, 0i32),
+            bind_dir: DIR_NONE,
+            skipped_be_count: 0u32,
+            retried: Set.new<BlockPos>(),
+        })
+        // Tick 1: torch fails can_survive -> re-queued once (items.len() == 3).
+        server_tick_all(mut srv, mut cat)
+        assert srv.world.jobs.len() == 1u64
+        assert srv.world.jobs[0u64].items.len() == 3u64
+        // Tick 2: stone placed; now allow torch to survive before tick 3 retry.
+        server_tick_all(mut srv, mut cat)
+        marrow.sim_set_block_can_survive(sim, 0i32, 0i32, 64i32, 5i32, T_TORCH, ok_mask)
+        let _ = t_tick_until_idle(mut srv, mut cat, 60u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 5i32) == T_TORCH
+
+        // Vanished support at finalize_render_block clears to air instead of floating.
+        marrow.sim_set_block_can_survive(sim, 0i32, 1i32, 64i32, 5i32, T_TORCH, no_surv)
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 5i32, T_RENDER_BLK)
+        let rb_t: RenderBlockState = RenderBlockState.new(STATE_AIR, "minecraft:torch", .Grow, true)
+        finalize_render_block(mut cat, dpos(0i32, 1i32, 64i32, 5i32), rb_t)
+        assert marrow.WorldRead.get_block(0i32, 1i32, 64i32, 5i32) == T_AIR
+
+        // Orphaned double-chest half adjusted to single via block_update_shape on finalize.
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 5i32, T_RENDER_BLK)
+        let rb_c: RenderBlockState = RenderBlockState.new(STATE_AIR, "minecraft:chest[facing=north,type=left,waterlogged=false]", .Grow, false)
+        finalize_render_block(mut cat, dpos(0i32, 2i32, 64i32, 5i32), rb_c)
+        assert marrow.WorldRead.get_block(0i32, 2i32, 64i32, 5i32) == T_CHEST_SINGLE
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_roll_block_loot_and_fortune_enchant_filter" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let cob_drop: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: id_hash_str("minecraft:cobblestone"), count: 1u32, meta_id: 0u32 }]
+    let stn_drop: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: id_hash_str("minecraft:stone"), count: 1u32, meta_id: 0u32 }]
+    let slb_drop: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: id_hash_str("minecraft:oak_slab"), count: 2u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, T_STONE, false, cob_drop)
+    marrow.sim_set_roll_block_loot(sim, T_STONE, true, stn_drop)
+    marrow.sim_set_roll_block_loot(sim, T_SLAB_DBL, true, slb_drop)
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        // First server tick registers the Fortune exclusion filter on gadget_exchanging.
+        server_tick_all(mut srv, mut cat)
+        assert srv.enchant_filter_synced
+
+        // Exact Silk Touch cost query via roll_block_loot.
+        let sd: Vec<marrow.LootStack> = silk_drops_for_state(mut cat, 0i32, bpos(0i32, 64i32, 0i32), T_SLAB_DBL, "minecraft:oak_slab[type=double,waterlogged=false]", 1u32)
+        assert sd.len() == 1u64 && sd[0u64].count == 2u32 && sd[0u64].item_hash == id_hash_str("minecraft:oak_slab")
+
+        // Exchange stone -> dirt without Silk Touch: player receives cobblestone (not stone).
+        marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 4i32, T_STONE)
+        let gd: GadgetData = GadgetData.default()
+        gd.block_state = "minecraft:dirt"
+        gd.set_mode(.Exchanging, .Surface)
+        gd.range = 1i32
+        gd.energy = 1000i32
+        gd.anchor_pos = bpos(0i32, 63i32, 4i32)
+        gd.anchor_side = DIR_UP
+        let m0: u32 = intern_gadget_live(0u32, gd, true, DEF_MAX_POWER_EXCHANGING) ?? 0u32
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, t_stack("buildinggadgets2:gadget_exchanging", 1i64, m0))
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 1u16, t_stack("minecraft:dirt", 2i64, 0u32))
+        let pctx: PlayerModeCtx = PlayerModeCtx {
+            player_id: 1u32, dim: 0i32, pos: marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 },
+            eye_height: 1.62f64, yaw: 0.0f32, pitch: 0.0f32, horiz_facing: DIR_SOUTH,
+            creative: false, may_build: true, is_server: true,
+        }
+        handle_gadget_use(mut srv, mut cat, pctx, 0u16, .Exchanging, marrow.WorldRead.player_slot_get(1u32, 0u16), false)
+        let _ = t_tick_until_idle(mut srv, mut cat, 80u32)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 63i32, 4i32) == T_DIRT
+        assert count_player_items(1u32, id_hash_str("minecraft:cobblestone")) == 1u32
+        assert count_player_items(1u32, id_hash_str("minecraft:stone")) == 0u32
+    }
+    let filter_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+        match st.builder_ops.enchant_filters.get_view(bg2_hash(ITM_GADGET_EXCHANGING)) {
+            .Some(ef) => ef.flags == (marrow.ENCH_DENY_PRIMARY | marrow.ENCH_DENY_SUPPORTED)
+                && ef.denied.len() == 1u64
+                && ef.denied[0u64] == id_hash_str("minecraft:fortune"),
+            .None => false,
+        }
+    })
+    assert filter_ok
+    marrow.sim_close(move sim)
+}
+
+test "simhost_block_scene_and_all_six_render_types" {
+    let dp: DimPos = dpos(0i32, 1i32, 64i32, 2i32)
+    let rts: [RenderType; 6] = [.Grow, .Fade, .Squish, .GrowUp, .RiseUp, .Snap]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let rb: ClientRenderBlock = ClientRenderBlock { draw_size: 10u8, render_type: rts[i], shrinking: false, state_id: T_STONE }
+        let .Some(inst) = make_render_block_instance(dp, rb, 0.5f32, true, 0x05u8) else { assert false; return }
+        assert marrow.world_block_instance_valid(inst)
+        let both_clip: u16 = marrow.WORLD_BLOCK_CLIP_UV_ADJUST | marrow.WORLD_BLOCK_CLIP_UV_BOTTOM_UP
+        assert (inst.flags & both_clip) != both_clip
+        if rts[i] == .GrowUp { assert (inst.flags & marrow.WORLD_BLOCK_CLIP_UV_ADJUST) != 0u16 && inst.clip_y_max == 0.5f32 }
+        if rts[i] == .RiseUp { assert (inst.flags & marrow.WORLD_BLOCK_CLIP_UV_BOTTOM_UP) != 0u16 && inst.clip_y_max == 0.5f32 }
+        if rts[i] == .Fade { assert (inst.tint_rgba & 0xFFu32) < 255u32 && inst.cull_mask == 0x05u8 }
+        if rts[i] == .Snap { assert inst.clip_y_max > 0.8f32 && (inst.tint_rgba & 0xFFu32) == 0xFFu32 }
+        i += 1u64
+    }
+    // SNAP skips early growing frames (< 0.1) matching upstream RenderBlockBER.
+    let snap_early: ClientRenderBlock = ClientRenderBlock { draw_size: 1u8, render_type: .Snap, shrinking: false, state_id: T_STONE }
+    assert make_render_block_instance(dp, snap_early, 0.05f32, true, 0u8) is .None
+
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    provide { marrow.SimHost(sim) } {
+        let cat: BlockCatalog = BlockCatalog.new()
+        let rs: RenderScratch = RenderScratch.new()
+        let list: Vec<StatePos> = Vec.new<StatePos>()
+        list.push(StatePos { state: "minecraft:stone", pos: bpos(0i32, 0i32, 0i32) })
+        list.push(StatePos { state: "minecraft:air", pos: bpos(1i32, 0i32, 0i32) })
+        list.push(StatePos { state: "minecraft:dirt", pos: bpos(2i32, 1i32, 0i32) })
+        let k: Uuid128 = Uuid128 { hi: 1u64, lo: 2u64 }
+        let r: Uuid128 = Uuid128 { hi: 3u64, lo: 4u64 }
+        assert ensure_tm_preview_scene(mut rs, mut cat, k, r, list.view_of())
+        assert rs.tm_scene_span[0u64] == 3i32 && rs.tm_scene_span[1u64] == 2i32 && rs.tm_scene_span[2u64] == 1i32
+        assert marrow.Ui.block_scene("bg2.tm.pv.scene", SCENE_ID_TM_PREVIEW, marrow.rect(10.0f32, 10.0f32, 120.0f32, 120.0f32), 35.0f32, 28.0f32, 0.0f32, 0.0f32, 1.0f32, 0u32)
+
+        let rbs: Map<DimPos, ClientRenderBlock> = Map.new<DimPos, ClientRenderBlock>()
+        rbs.insert(dp, ClientRenderBlock { draw_size: 10u8, render_type: .GrowUp, shrinking: false, state_id: T_STONE })
+        let cache: Map<Uuid128, CopyCacheEntry> = Map.new<Uuid128, CopyCacheEntry>()
+        let req: Option<(Uuid128, Uuid128)> = .None
+        render_world_overlays(mut rs, mut cat, Bg2Config.default(), cache, rbs, mut req)
+
+        let counts_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            st.block_scene.scenes.len() == 1u64
+                && st.block_scene.scenes[0u64].block_count == 2u32
+                && st.block_scene.ui_draws.len() == 1u64
+                && st.block_scene.world_blocks.len() == 1u64
+        })
+        assert counts_ok
+
+        rs.reset_scenes()
+        flush_pending_scene_free(mut rs)
+        let freed: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            st.block_scene.scenes.is_empty()
+        })
+        assert freed
     }
     marrow.sim_close(move sim)
 }

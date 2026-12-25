@@ -22,6 +22,8 @@ pub struct ServerState {
     pub rb_deltas: Vec<RenderBlockDelta>
     /// Whether `TemplateManager` `PortBus` endpoints need registration after world load.
     pub ports_need_sync: bool
+    /// Whether the `gadget_exchanging` enchantment exclusion filter has been registered on this server.
+    pub enchant_filter_synced: bool
     /// Seed mixed into generated UUIDs.
     pub rng_seed: u64
 }
@@ -37,6 +39,7 @@ pub fn ServerState.new() -> ServerState {
         rate: Map.new<u32, RateBucket>(),
         rb_deltas: Vec.new<RenderBlockDelta>(),
         ports_need_sync: false,
+        enchant_filter_synced: false,
         rng_seed: 0x4247_325F_5345_4544u64,
     }
 }
@@ -144,6 +147,168 @@ priv fn push_rb_remove(mut srv: ServerState, pos: DimPos) {
     })
 }
 
+/// Registers the per-item enchantment exclusion filter denying `minecraft:fortune` on `gadget_exchanging`
+/// (both enchanting table primary and anvil/`/enchant` supported) while keeping `minecraft:silk_touch`.
+pub fn sync_enchant_filters() -> bool needs { marrow.WorldWrite } {
+    let denied: [u64; 1] = [id_hash_str("minecraft:fortune")]
+    marrow.WorldWrite.item_set_enchant_filter(
+        bg2_hash(ITM_GADGET_EXCHANGING),
+        denied,
+        marrow.ENCH_DENY_PRIMARY | marrow.ENCH_DENY_SUPPORTED,
+    )
+}
+
+/// Resolves exact Silk Touch item drops for `state_id` via `WorldWrite.roll_block_loot`
+/// (mirrors upstream `GadgetUtils.getDropsForBlockState`, falling back to the block's base item
+/// when the loot table does not include it, such as tall grass or cake).
+pub fn silk_drops_for_state(
+    mut cat: BlockCatalog,
+    dim: i32,
+    pos: BlockPos,
+    state_id: u32,
+    state_name: str,
+    player_id: u32,
+) -> Vec<marrow.LootStack> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let out: Vec<marrow.LootStack> = Vec.new<marrow.LootStack>()
+    if state_id == 0u32 || is_air_name(state_name) { return out }
+    let base_item: u64 = cat.item_for_state(state_id)
+    let air_h: u64 = id_hash_str("minecraft:air")
+    let buf: [marrow.LootStack; 16] = [marrow.loot_stack_empty(); 16]
+    let n: u32 = marrow.WorldWrite.roll_block_loot(
+        dim, pos.x, pos.y, pos.z, state_id, player_id, 0u64, 0u32,
+        marrow.ROLL_LOOT_FORCE_SILK_TOUCH | marrow.ROLL_LOOT_IGNORE_GAMERULE,
+        mut buf,
+    )
+    let lim: u64 = if n.to_u64() > 16u64 { 16u64 } else { n.to_u64() }
+    let has_base: bool = false
+    let i: u64 = 0u64
+    while i < lim {
+        let s: marrow.LootStack = buf[i]
+        if s.item_hash != 0u64 && s.item_hash != air_h && s.count > 0u32 {
+            if base_item != 0u64 && s.item_hash == base_item {
+                has_base = true
+            }
+            out.push(s)
+        }
+        i += 1u64
+    }
+    if !has_base {
+        out.clear()
+        if base_item != 0u64 && base_item != air_h {
+            out.push(marrow.LootStack {
+                item_hash: base_item,
+                count: item_count_for_state_name(state_name),
+                meta_id: 0u32,
+            })
+        }
+    }
+    out
+}
+
+priv fn take_required_drops(
+    player_id: u32,
+    drops: [marrow.LootStack],
+    simulate: bool,
+    has_bound: bool,
+    bound_pos: DimPos,
+    bind_dir: u8,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if drops.is_empty() { return false }
+    // Aggregate duplicate item hashes (e.g. multiple loot pools returning the same item).
+    let i: u64 = 0u64
+    while i < drops.len() {
+        let ih: u64 = drops[i].item_hash
+        let seen: bool = false
+        let j: u64 = 0u64
+        while j < i {
+            if drops[j].item_hash == ih { seen = true; break }
+            j += 1u64
+        }
+        if !seen {
+            let need: u32 = 0u32
+            let k: u64 = i
+            while k < drops.len() {
+                if drops[k].item_hash == ih { need += drops[k].count }
+                k += 1u64
+            }
+            if !remove_items_for_build(player_id, ih, need, true, has_bound, bound_pos, bind_dir) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    if simulate { return true }
+    let taken: Vec<(u64, u32)> = Vec.new<(u64, u32)>()
+    let m: u64 = 0u64
+    while m < drops.len() {
+        let ih: u64 = drops[m].item_hash
+        let cnt: u32 = drops[m].count
+        if !remove_items_for_build(player_id, ih, cnt, false, has_bound, bound_pos, bind_dir) {
+            let r: u64 = 0u64
+            while r < taken.len() {
+                let (rih, rcnt) = taken[r]
+                give_item_to_player(player_id, rih, 0u32, rcnt, has_bound, bound_pos, bind_dir)
+                r += 1u64
+            }
+            return false
+        }
+        taken.push((ih, cnt))
+        m += 1u64
+    }
+    true
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() { out.push(src[i]); i += 1u64 }
+    out
+}
+
+priv fn place_render_block_with_te(
+    mut srv: ServerState,
+    mut cat: BlockCatalog,
+    dp: DimPos,
+    source_state: str,
+    target_state: str,
+    rt: RenderType,
+    drop_on_break: bool,
+    draw_size_override: Option<u8>,
+    te_nbt: [u8],
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rbid: u32 = cat.render_block_state_id()
+    let flags: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS
+    if rbid == 0u32 {
+        // Only occurs in bare SimHost tests without render_block registered: apply target directly.
+        let tid: u32 = if is_air_name(target_state) { 0u32 } else { cat.state_id(target_state) ?? 0u32 }
+        if !marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, tid, flags) {
+            return false
+        }
+        if !te_nbt.is_empty() && tid != 0u32 {
+            let _ = marrow.WorldWrite.set_block_entity_nbt(dp.dim, dp.x, dp.y, dp.z, marrow.BE_NBT_INCLUDE_COMPONENTS, te_nbt)
+        }
+        return true
+    }
+    let cur: u32 = marrow.WorldRead.get_block(dp.dim, dp.x, dp.y, dp.z)
+    if cur != rbid {
+        if !marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, rbid, flags) {
+            return false
+        }
+    }
+    let rb: RenderBlockState = RenderBlockState.new(source_state, target_state, rt, drop_on_break)
+    if !te_nbt.is_empty() {
+        rb.te_nbt = clone_u8_vec(te_nbt)
+    }
+    if draw_size_override is .Some(ds) {
+        let mt: u8 = render_type_max_ticks(rt)
+        rb.draw_size = if ds > mt { mt } else { ds }
+    }
+    push_rb_delta(mut srv, mut cat, dp, rb)
+    srv.world.render_blocks.insert(dp, move rb)
+    srv.world.dirty = true
+    true
+}
+
 priv fn place_render_block(
     mut srv: ServerState,
     mut cat: BlockCatalog,
@@ -154,28 +319,8 @@ priv fn place_render_block(
     drop_on_break: bool,
     draw_size_override: Option<u8>,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    let rbid: u32 = cat.render_block_state_id()
-    let flags: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS
-    if rbid == 0u32 {
-        // Only occurs in bare SimHost tests without render_block registered: apply target directly.
-        let tid: u32 = if is_air_name(target_state) { 0u32 } else { cat.state_id(target_state) ?? 0u32 }
-        return marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, tid, flags)
-    }
-    let cur: u32 = marrow.WorldRead.get_block(dp.dim, dp.x, dp.y, dp.z)
-    if cur != rbid {
-        if !marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, rbid, flags) {
-            return false
-        }
-    }
-    let rb: RenderBlockState = RenderBlockState.new(source_state, target_state, rt, drop_on_break)
-    if draw_size_override is .Some(ds) {
-        let mt: u8 = render_type_max_ticks(rt)
-        rb.draw_size = if ds > mt { mt } else { ds }
-    }
-    push_rb_delta(mut srv, mut cat, dp, rb)
-    srv.world.render_blocks.insert(dp, move rb)
-    srv.world.dirty = true
-    true
+    let empty: [u8; 0] = []
+    place_render_block_with_te(mut srv, mut cat, dp, source_state, target_state, rt, drop_on_break, draw_size_override, empty)
 }
 
 priv fn record_undo_entry(mut srv: ServerState, build_uuid: Uuid128, state: str, pos: BlockPos) {
@@ -219,11 +364,78 @@ priv fn update_cut_entry(mut srv: ServerState, gadget_uuid: Uuid128, rel_pos: Bl
     srv.world.dirty = true
 }
 
-priv fn cleanup_cut_if_empty(mut srv: ServerState, gadget_uuid: Uuid128) {
+priv fn put_cut_te(mut srv: ServerState, gadget_uuid: Uuid128, rel_pos: BlockPos, move nbt_bytes: Vec<u8>) {
+    if nbt_bytes.is_empty() { return }
+    let tags: Vec<TagPos> = srv.world.te_map.remove(gadget_uuid) ?? Vec.new<TagPos>()
+    let i: u64 = 0u64
+    let replaced: bool = false
+    while i < tags.len() {
+        if tags[i].pos == rel_pos {
+            tags[i].nbt_bytes = clone_u8_vec(nbt_bytes.view_of())
+            replaced = true
+            break
+        }
+        i += 1u64
+    }
+    if !replaced {
+        tags.push(TagPos { pos: rel_pos, nbt_bytes: move nbt_bytes })
+    }
+    srv.world.te_map.insert(gadget_uuid, move tags)
+    srv.world.dirty = true
+}
+
+priv fn take_cut_te(mut srv: ServerState, gadget_uuid: Uuid128, rel_pos: BlockPos) -> Vec<u8> {
+    let .Some(tags) = srv.world.te_map.remove(gadget_uuid) else { return Vec.new<u8>() }
+    let found: Vec<u8> = Vec.new<u8>()
+    let keep: Vec<TagPos> = Vec.with_capacity<TagPos>(tags.len())
+    let i: u64 = 0u64
+    while i < tags.len() {
+        if tags[i].pos == rel_pos && found.is_empty() {
+            found = clone_u8_vec(tags[i].nbt_bytes.view_of())
+        } else {
+            keep.push(tag_pos_clone(tags[i]))
+        }
+        i += 1u64
+    }
+    srv.world.te_map.insert(gadget_uuid, move keep)
+    if !found.is_empty() { srv.world.dirty = true }
+    found
+}
+
+priv fn cleanup_cut_if_empty(mut srv: ServerState, gadget_uuid: Uuid128) -> bool {
     if !srv.world.has_non_empty_copy(gadget_uuid) {
         let _ = srv.world.copy_map.remove(gadget_uuid)
         let _ = srv.world.te_map.remove(gadget_uuid)
         srv.world.dirty = true
+        return true
+    }
+    false
+}
+
+priv fn clear_player_cut_copy_uuid(player_id: u32, hint_slot: u16, gadget_uuid: Uuid128, max_e: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if player_id == 0u32 || uuid_is_nil(gadget_uuid) { return }
+    let cut_h: u64 = bg2_hash(ITM_GADGET_CUT_PASTE)
+    let sh0: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, hint_slot)
+    if !marrow.stack_handle_is_empty(sh0) && sh0.key.bits == cut_h {
+        let gd: GadgetData = read_gadget_live(stack_meta_id(sh0))
+        if gd.uuid == gadget_uuid && !uuid_is_nil(gd.copy_uuid) {
+            gd.copy_uuid = UUID_NIL
+            let _ = save_gadget_to_slot(player_id, hint_slot, sh0, gd, true, max_e)
+            return
+        }
+    }
+    let s: u16 = 0u16
+    while s < 36u16 {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+        if !marrow.stack_handle_is_empty(sh) && sh.key.bits == cut_h {
+            let gd: GadgetData = read_gadget_live(stack_meta_id(sh))
+            if gd.uuid == gadget_uuid && !uuid_is_nil(gd.copy_uuid) {
+                gd.copy_uuid = UUID_NIL
+                let _ = save_gadget_to_slot(player_id, s, sh, gd, true, max_e)
+                return
+            }
+        }
+        s += 1u16
     }
 }
 
@@ -285,7 +497,6 @@ priv fn enqueue_build_job(
     let build_uuid: Uuid128 = srv_next_uuid(mut srv)
     let cost: i32 = srv.cfg.energy_cost(kind)
     let (min_y, max_y) = dim_y_bounds(pctx.dim)
-    let evap: bool = dim_evaporates_water(pctx.dim)
     let queued: Vec<StatePos> = Vec.new<StatePos>()
     let empty: [str; 0] = []
     let i: u64 = 0u64
@@ -302,17 +513,17 @@ priv fn enqueue_build_job(
                 let can_rep: bool = cat.is_air(cur_id) || facts_is_replaceable(cat.block_facts(cur_id))
                 if can_rep {
                     if cat.state_id(st) is .Some(sid) {
-                        if is_valid_block_state(mut cat, sid) && !cat.is_render_block(sid) {
+                        let surv_ok: bool = !(kind == .Building && need_items) || state_can_survive_at(pctx.dim, wp, sid)
+                        if surv_ok && is_valid_block_state(mut cat, sid) && !cat.is_render_block(sid) {
                             let fk: u8 = fluid_kind_of_state(mut cat, sid)
-                            if !(fk == FLUID_WATER && evap) {
+                            if !(fk == FLUID_WATER && water_evaporates_at(pctx.dim, wp, sid)) {
                                 let has_mat: bool = if pctx.creative || !need_items {
                                     true
                                 } else if fk != FLUID_NONE {
                                     remove_fluid_source(pctx.player_id, fk, true, gd.has_bound, gd.bound_pos, gd.bind_dir)
                                 } else {
-                                    let ih: u64 = cat.item_for_state(sid)
-                                    let cnt: u32 = item_count_for_state_name(st)
-                                    remove_items_for_build(pctx.player_id, ih, cnt, true, gd.has_bound, gd.bound_pos, gd.bind_dir)
+                                    let req: Vec<marrow.LootStack> = silk_drops_for_state(mut cat, pctx.dim, wp, sid, st, pctx.player_id)
+                                    take_required_drops(pctx.player_id, req.view_of(), true, gd.has_bound, gd.bound_pos, gd.bind_dir)
                                 }
                                 if has_mat {
                                     if !pctx.creative && gd.energy < cost {
@@ -355,6 +566,8 @@ priv fn enqueue_build_job(
         started_creative: pctx.creative,
         has_silk_touch: false,
         tool_slot: slot,
+        tool_item_hash: 0u64,
+        tool_meta_id: 0u32,
         has_bound: gd.has_bound,
         bound_pos: gd.bound_pos,
         bind_dir: gd.bind_dir,
@@ -381,7 +594,6 @@ priv fn enqueue_exchange_job(
     let build_uuid: Uuid128 = srv_next_uuid(mut srv)
     let cost: i32 = srv.cfg.energy_cost(kind)
     let (min_y, max_y) = dim_y_bounds(pctx.dim)
-    let evap: bool = dim_evaporates_water(pctx.dim)
     let queued: Vec<StatePos> = Vec.new<StatePos>()
     let empty: [str; 0] = []
     let affect_tiles: bool = gd.get_toggle(.AffectTiles) || is_cut_paste || kind == .CopyPaste
@@ -402,18 +614,18 @@ priv fn enqueue_exchange_job(
                     let same: bool = (new_is_air && cat.is_air(old_id)) || (!new_is_air && old_id == new_id)
                     let old_ok: bool = !same && !cat.is_render_block(old_id) && is_valid_block_state(mut cat, old_id)
                         && (affect_tiles || !facts_has_be(cat.block_facts(old_id)))
-                    let new_ok: bool = new_is_air || (is_valid_block_state(mut cat, new_id) && !cat.is_render_block(new_id))
+                    let surv_ok: bool = new_is_air || kind != .Exchanging || state_can_survive_at(pctx.dim, wp, new_id)
+                    let new_ok: bool = new_is_air || (surv_ok && is_valid_block_state(mut cat, new_id) && !cat.is_render_block(new_id))
                     if old_ok && new_ok {
                         let fk: u8 = if new_is_air { FLUID_NONE } else { fluid_kind_of_state(mut cat, new_id) }
-                        if !(fk == FLUID_WATER && evap) {
+                        if !(fk == FLUID_WATER && water_evaporates_at(pctx.dim, wp, new_id)) {
                             let has_mat: bool = if pctx.creative || !need_items || new_is_air {
                                 true
                             } else if fk != FLUID_NONE {
                                 remove_fluid_source(pctx.player_id, fk, true, gd.has_bound, gd.bound_pos, gd.bind_dir)
                             } else {
-                                let ih: u64 = cat.item_for_state(new_id)
-                                let cnt: u32 = item_count_for_state_name(st)
-                                remove_items_for_build(pctx.player_id, ih, cnt, true, gd.has_bound, gd.bound_pos, gd.bind_dir)
+                                let req: Vec<marrow.LootStack> = silk_drops_for_state(mut cat, pctx.dim, wp, new_id, st, pctx.player_id)
+                                take_required_drops(pctx.player_id, req.view_of(), true, gd.has_bound, gd.bound_pos, gd.bind_dir)
                             }
                             if has_mat {
                                 if !pctx.creative && gd.energy < cost {
@@ -433,7 +645,9 @@ priv fn enqueue_exchange_job(
         i += 1u64
     }
     if queued.is_empty() { return .None }
-    let silk: bool = stack_has_silk_touch(stack.key.bits, stack_meta_id(stack))
+    let raw_meta: u32 = stack_meta_id(stack)
+    let safe_meta: u32 = if raw_meta == marrow.META_ID_INVALID { 0u32 } else { raw_meta }
+    let silk: bool = stack_has_silk_touch(stack.key.bits, safe_meta)
     let orig: u64 = queued.len()
     srv.world.jobs.push(BuildJob {
         build_uuid,
@@ -456,6 +670,8 @@ priv fn enqueue_exchange_job(
         started_creative: pctx.creative,
         has_silk_touch: silk,
         tool_slot: slot,
+        tool_item_hash: stack.key.bits,
+        tool_meta_id: safe_meta,
         has_bound: gd.has_bound,
         bound_pos: gd.bound_pos,
         bind_dir: gd.bind_dir,
@@ -506,7 +722,8 @@ pub fn copy_and_store(
 }
 
 /// Starts a Cut operation on a Cut Paste Gadget (mirrors `GadgetCutPaste.cutAndStore`).
-/// Fails closed on block entities while `GAP-BG2-01` is open so BE contents are never lost or duped.
+/// Captures `BlockEntity` NBT (including components) and clears with `SET_BLOCK_SKIP_BE_SIDEEFFECTS`;
+/// fails closed on `onlyOpCanSetNbt()` (e.g. `command_block`) and oversized (`> 2 MiB`) block entities.
 pub fn cut_and_store(
     mut srv: ServerState,
     pctx: PlayerModeCtx,
@@ -584,6 +801,8 @@ pub fn cut_and_store(
         started_creative: pctx.creative,
         has_silk_touch: false,
         tool_slot: slot,
+        tool_item_hash: 0u64,
+        tool_meta_id: 0u32,
         has_bound: false,
         bound_pos: dpos(0i32, 0i32, 0i32, 0i32),
         bind_dir: DIR_NONE,
@@ -823,6 +1042,8 @@ pub fn handle_gadget_use(
                     started_creative: pctx.creative,
                     has_silk_touch: false,
                     tool_slot: slot,
+                    tool_item_hash: 0u64,
+                    tool_meta_id: 0u32,
                     has_bound: false,
                     bound_pos: dpos(0i32, 0i32, 0i32, 0i32),
                     bind_dir: DIR_NONE,
@@ -920,6 +1141,8 @@ pub fn handle_undo(
                 started_creative: pctx.creative,
                 has_silk_touch: false,
                 tool_slot: slot,
+                tool_item_hash: 0u64,
+                tool_meta_id: 0u32,
                 has_bound: false,
                 bound_pos: dpos(0i32, 0i32, 0i32, 0i32),
                 bind_dir: DIR_NONE,
@@ -964,6 +1187,8 @@ pub fn handle_undo(
                 started_creative: pctx.creative,
                 has_silk_touch: true,
                 tool_slot: slot,
+                tool_item_hash: 0u64,
+                tool_meta_id: 0u32,
                 has_bound: gd.has_bound,
                 bound_pos: gd.bound_pos,
                 bind_dir: gd.bind_dir,
@@ -1008,6 +1233,8 @@ pub fn handle_undo(
                 started_creative: pctx.creative,
                 has_silk_touch: true,
                 tool_slot: slot,
+                tool_item_hash: 0u64,
+                tool_meta_id: 0u32,
                 has_bound: gd.has_bound,
                 bound_pos: gd.bound_pos,
                 bind_dir: gd.bind_dir,
@@ -1056,6 +1283,7 @@ pub fn handle_anchor(
 /// Rotates stored Copy/Cut data 90 degrees CW on the player's held gadget (mirrors `PacketRotate`).
 pub fn handle_rotate(
     mut srv: ServerState,
+    mut cat: BlockCatalog,
     player_id: u32,
     slot: u16,
     kind: GadgetKind,
@@ -1079,7 +1307,7 @@ pub fn handle_rotate(
         .Some(v) => tag_pos_vec_clone(v.view_of()),
         .None => Vec.new<TagPos>(),
     }
-    let (rot_s, rot_t) = rotate_structure_cw90(cur.view_of(), cur_te.view_of())
+    let (rot_s, rot_t) = rotate_structure_cw90_live(mut cat, cur.view_of(), cur_te.view_of())
     gd.copy_uuid = srv_next_uuid(mut srv)
     let _ = send_copy_data_to_player(player_id, gd.uuid, gd.copy_uuid, rot_s.view_of())
     srv.world.copy_map.insert(gd.uuid, move rot_s)
@@ -1115,28 +1343,43 @@ priv fn step_one_job_item(
             let .Some(sid) = cat.state_id(sp.state) else { return }
             if !is_valid_block_state(mut cat, sid) || cat.is_render_block(sid) { return }
             let fk: u8 = fluid_kind_of_state(mut cat, sid)
-            if fk == FLUID_WATER && dim_evaporates_water(job.dim) { return }
+            if fk == FLUID_WATER && water_evaporates_at(job.dim, wp, sid) { return }
+            if !state_can_survive_at(job.dim, wp, sid) {
+                // Single retry so dependent blocks (torches, rails, crops) wait for their support block.
+                if !job.retried.contains(wp) {
+                    let _ = job.retried.insert(wp)
+                    job.items.push(move sp)
+                }
+                return
+            }
             let cur_id: u32 = marrow.WorldRead.get_block(job.dim, wp.x, wp.y, wp.z)
             if !cat.is_air(cur_id) && !facts_is_replaceable(cat.block_facts(cur_id)) { return }
             let pay: bool = !creative && job.need_items
-            let ih: u64 = if fk == FLUID_NONE { cat.item_for_state(sid) } else { 0u64 }
-            let cnt: u32 = if fk == FLUID_NONE { item_count_for_state_name(sp.state) } else { 1u32 }
+            let req: Vec<marrow.LootStack> = if pay && fk == FLUID_NONE {
+                silk_drops_for_state(mut cat, job.dim, wp, sid, sp.state, job.player_id)
+            } else {
+                Vec.new<marrow.LootStack>()
+            }
             if pay {
                 let ok: bool = if fk != FLUID_NONE {
                     remove_fluid_source(job.player_id, fk, true, job.has_bound, job.bound_pos, job.bind_dir)
                 } else {
-                    remove_items_for_build(job.player_id, ih, cnt, true, job.has_bound, job.bound_pos, job.bind_dir)
+                    take_required_drops(job.player_id, req.view_of(), true, job.has_bound, job.bound_pos, job.bind_dir)
                 }
                 if !ok { return }
             }
-            if job.is_cut_paste {
-                // Atomically consume the cut entry before placing (prevents double-paste on crash/reload).
+            let te_nbt: Vec<u8> = if job.is_cut_paste {
+                // Atomically consume the cut entry (and any BE NBT) before placing (prevents double-paste on crash/reload).
                 if !consume_cut_entry(mut srv, job.gadget_uuid, sp.pos) { return }
+                take_cut_te(mut srv, job.gadget_uuid, sp.pos)
+            } else {
+                Vec.new<u8>()
             }
             let drop_flag: bool = pay || job.is_cut_paste
-            if !place_render_block(mut srv, mut cat, dp, STATE_AIR, sp.state, job.render_type, drop_flag, .None) {
+            if !place_render_block_with_te(mut srv, mut cat, dp, STATE_AIR, sp.state, job.render_type, drop_flag, .None, te_nbt.view_of()) {
                 if job.is_cut_paste {
                     update_cut_entry(mut srv, job.gadget_uuid, sp.pos, sp.state)
+                    put_cut_te(mut srv, job.gadget_uuid, sp.pos, move te_nbt)
                 }
                 return
             }
@@ -1144,7 +1387,7 @@ priv fn step_one_job_item(
                 let paid: bool = if fk != FLUID_NONE {
                     remove_fluid_source(job.player_id, fk, false, job.has_bound, job.bound_pos, job.bind_dir)
                 } else {
-                    remove_items_for_build(job.player_id, ih, cnt, false, job.has_bound, job.bound_pos, job.bind_dir)
+                    take_required_drops(job.player_id, req.view_of(), false, job.has_bound, job.bound_pos, job.bind_dir)
                 }
                 if !paid {
                     let _ = srv.world.render_blocks.remove(dp)
@@ -1168,7 +1411,14 @@ priv fn step_one_job_item(
             }
             if !new_is_air && (!is_valid_block_state(mut cat, new_id) || cat.is_render_block(new_id)) { return }
             let fk: u8 = if new_is_air { FLUID_NONE } else { fluid_kind_of_state(mut cat, new_id) }
-            if fk == FLUID_WATER && dim_evaporates_water(job.dim) { return }
+            if fk == FLUID_WATER && water_evaporates_at(job.dim, wp, new_id) { return }
+            if !new_is_air && !state_can_survive_at(job.dim, wp, new_id) {
+                if !job.retried.contains(wp) {
+                    let _ = job.retried.insert(wp)
+                    job.items.push(move sp)
+                }
+                return
+            }
 
             let raw_old_id: u32 = marrow.WorldRead.get_block(job.dim, wp.x, wp.y, wp.z)
             let old_state: str = cat.state_name(raw_old_id)
@@ -1177,6 +1427,7 @@ priv fn step_one_job_item(
             let ds_override: Option<u8> = .None
             if cat.is_render_block(raw_old_id) {
                 if srv.world.render_blocks.get_view(dp) is .Some(rb) {
+                    if !rb.te_nbt.is_empty() { return }
                     old_state = rb.target_state.clone()
                     old_render = rb.render_state.clone()
                     old_id = if is_air_name(old_state) { 0u32 } else { cat.state_id(old_state) ?? 0u32 }
@@ -1190,24 +1441,31 @@ priv fn step_one_job_item(
             if (new_is_air && is_air_name(old_state)) || (!new_is_air && old_state == sp.state) { return }
 
             let pay: bool = !creative && job.need_items && !new_is_air
-            let ih: u64 = if !new_is_air && fk == FLUID_NONE { cat.item_for_state(new_id) } else { 0u64 }
-            let cnt: u32 = if !new_is_air && fk == FLUID_NONE { item_count_for_state_name(sp.state) } else { 1u32 }
+            let req: Vec<marrow.LootStack> = if pay && fk == FLUID_NONE {
+                silk_drops_for_state(mut cat, job.dim, wp, new_id, sp.state, job.player_id)
+            } else {
+                Vec.new<marrow.LootStack>()
+            }
             if pay {
                 let ok: bool = if fk != FLUID_NONE {
                     remove_fluid_source(job.player_id, fk, true, job.has_bound, job.bound_pos, job.bind_dir)
                 } else {
-                    remove_items_for_build(job.player_id, ih, cnt, true, job.has_bound, job.bound_pos, job.bind_dir)
+                    take_required_drops(job.player_id, req.view_of(), true, job.has_bound, job.bound_pos, job.bind_dir)
                 }
                 if !ok { return }
             }
-            if job.is_cut_paste {
+            let te_nbt: Vec<u8> = if job.is_cut_paste {
                 if !consume_cut_entry(mut srv, job.gadget_uuid, sp.pos) { return }
+                take_cut_te(mut srv, job.gadget_uuid, sp.pos)
+            } else {
+                Vec.new<u8>()
             }
             let src_for_rb: str = if old_render == sp.state { STATE_AIR } else { old_render }
             let drop_flag: bool = pay || job.is_cut_paste
-            if !place_render_block(mut srv, mut cat, dp, src_for_rb, sp.state, job.render_type, drop_flag, ds_override) {
+            if !place_render_block_with_te(mut srv, mut cat, dp, src_for_rb, sp.state, job.render_type, drop_flag, ds_override, te_nbt.view_of()) {
                 if job.is_cut_paste {
                     update_cut_entry(mut srv, job.gadget_uuid, sp.pos, sp.state)
+                    put_cut_te(mut srv, job.gadget_uuid, sp.pos, move te_nbt)
                 }
                 return
             }
@@ -1215,7 +1473,7 @@ priv fn step_one_job_item(
                 let paid: bool = if fk != FLUID_NONE {
                     remove_fluid_source(job.player_id, fk, false, job.has_bound, job.bound_pos, job.bind_dir)
                 } else {
-                    remove_items_for_build(job.player_id, ih, cnt, false, job.has_bound, job.bound_pos, job.bind_dir)
+                    take_required_drops(job.player_id, req.view_of(), false, job.has_bound, job.bound_pos, job.bind_dir)
                 }
                 if !paid {
                     let _ = srv.world.render_blocks.remove(dp)
@@ -1228,17 +1486,32 @@ priv fn step_one_job_item(
                 let ofk: u8 = fluid_kind_of_state(mut cat, old_id)
                 if ofk != FLUID_NONE {
                     give_fluid_source(job.player_id, ofk, job.has_bound, job.bound_pos, job.bind_dir)
-                } else if job.is_undo || (job.has_silk_touch && job.has_bound) {
-                    let oih: u64 = cat.item_for_state(old_id)
-                    let ocnt: u32 = item_count_for_state_name(old_state)
-                    give_item_to_player(job.player_id, oih, 0u32, ocnt, job.has_bound, job.bound_pos, job.bind_dir)
+                } else if job.is_undo {
+                    let drops: Vec<marrow.LootStack> = silk_drops_for_state(mut cat, job.dim, wp, old_id, old_state, job.player_id)
+                    let di: u64 = 0u64
+                    while di < drops.len() {
+                        give_item_to_player(job.player_id, drops[di].item_hash, drops[di].meta_id, drops[di].count, job.has_bound, job.bound_pos, job.bind_dir)
+                        di += 1u64
+                    }
                 } else {
-                    // Roll real vanilla block loot (respecting Silk Touch on the held gadget).
-                    // Routing arbitrary rolled loot directly to a bound inventory awaits GAP-BG2-04.
-                    let _ = marrow.WorldWrite.drop_block_loot(
-                        job.dim, wp.x, wp.y, wp.z, old_id, job.player_id, job.tool_slot,
-                        0u64, 0u32, marrow.DROP_LOOT_TO_PLAYER_INV,
+                    // Roll real vanilla block loot using the snapshotted gadget stack and route
+                    // drops to the bound inventory first, then player inventory, then feet.
+                    let lbuf: [marrow.LootStack; 32] = [marrow.loot_stack_empty(); 32]
+                    let safe_meta: u32 = if job.tool_meta_id == marrow.META_ID_INVALID { 0u32 } else { job.tool_meta_id }
+                    let lflags: u32 = if job.has_silk_touch { marrow.ROLL_LOOT_FORCE_SILK_TOUCH } else { 0u32 }
+                    let ln: u32 = marrow.WorldWrite.roll_block_loot(
+                        job.dim, wp.x, wp.y, wp.z, old_id, job.player_id,
+                        job.tool_item_hash, safe_meta, lflags, mut lbuf,
                     )
+                    let llim: u64 = if ln.to_u64() > 32u64 { 32u64 } else { ln.to_u64() }
+                    let di: u64 = 0u64
+                    while di < llim {
+                        let ls: marrow.LootStack = lbuf[di]
+                        if ls.item_hash != 0u64 && ls.count > 0u32 {
+                            give_item_to_player(job.player_id, ls.item_hash, ls.meta_id, ls.count, job.has_bound, job.bound_pos, job.bind_dir)
+                        }
+                        di += 1u64
+                    }
                 }
             }
             if !job.is_cut_paste && !job.is_undo {
@@ -1256,6 +1529,7 @@ priv fn step_one_job_item(
             let ds_override: Option<u8> = .None
             if cat.is_render_block(raw_old_id) {
                 if srv.world.render_blocks.get_view(dp) is .Some(rb) {
+                    if !rb.te_nbt.is_empty() { return }
                     old_state = rb.target_state.clone()
                     old_id = if is_air_name(old_state) { 0u32 } else { cat.state_id(old_state) ?? 0u32 }
                     ds_override = .Some(rb.draw_size)
@@ -1271,20 +1545,22 @@ priv fn step_one_job_item(
                 return
             }
             if is_air_name(old_state) { return }
-            // Clear to air with KNOWN_SHAPE | SUPPRESS_DROPS (48), then animate RenderBlock -> air.
-            let _ = marrow.WorldWrite.set_block_flags(
-                job.dim, wp.x, wp.y, wp.z, 0u32,
-                marrow.SET_BLOCK_KNOWN_SHAPE | marrow.SET_BLOCK_SUPPRESS_DROPS | marrow.SET_BLOCK_UPDATE_CLIENTS,
-            )
+            // Clear to air without dropping or spilling voided BE contents, then animate RenderBlock -> air.
+            let clr_flags: u32 = marrow.SET_BLOCK_KNOWN_SHAPE | marrow.SET_BLOCK_SUPPRESS_DROPS | marrow.SET_BLOCK_UPDATE_CLIENTS
+                | (if !job.return_items { marrow.SET_BLOCK_SKIP_BE_SIDEEFFECTS } else { 0u32 })
+            let _ = marrow.WorldWrite.set_block_flags(job.dim, wp.x, wp.y, wp.z, 0u32, clr_flags)
             let _ = place_render_block(mut srv, mut cat, dp, old_state, STATE_AIR, job.render_type, false, ds_override)
             if job.return_items && old_id != 0u32 {
                 let ofk: u8 = fluid_kind_of_state(mut cat, old_id)
                 if ofk != FLUID_NONE {
                     give_fluid_source(job.player_id, ofk, job.has_bound, job.bound_pos, job.bind_dir)
                 } else {
-                    let oih: u64 = cat.item_for_state(old_id)
-                    let ocnt: u32 = item_count_for_state_name(old_state)
-                    give_item_to_player(job.player_id, oih, 0u32, ocnt, job.has_bound, job.bound_pos, job.bind_dir)
+                    let drops: Vec<marrow.LootStack> = silk_drops_for_state(mut cat, job.dim, wp, old_id, old_state, job.player_id)
+                    let di: u64 = 0u64
+                    while di < drops.len() {
+                        give_item_to_player(job.player_id, drops[di].item_hash, drops[di].meta_id, drops[di].count, job.has_bound, job.bound_pos, job.bind_dir)
+                        di += 1u64
+                    }
                 }
             }
             if !job.is_undo {
@@ -1317,24 +1593,46 @@ priv fn step_one_job_item(
                 update_cut_entry(mut srv, job.gadget_uuid, rel, STATE_AIR)
                 return
             }
-            let f: marrow.BlockFacts = cat.block_facts(sid)
-            if facts_has_be(f) {
-                // Fail closed until GAP-BG2-01 (block_entity_nbt + UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS) lands:
-                // leave the block entity untouched in the world so its contents are never spilled or lost.
+            // Protect non-empty Marrow Template Managers (their 2 slots live in BG2W rather than a vanilla BE).
+            let is_tm_non_empty: bool = match srv.world.template_managers.get_view(dp) {
+                .Some(tm) => !tm.slot0.is_empty() || !tm.slot1.is_empty(),
+                .None => false,
+            }
+            if is_tm_non_empty {
                 update_cut_entry(mut srv, job.gadget_uuid, rel, STATE_AIR)
                 job.skipped_be_count += 1u32
                 return
             }
+            let f: marrow.BlockFacts = cat.block_facts(sid)
+            let te_nbt: Vec<u8> = if facts_has_be(f) {
+                match read_block_entity_nbt(job.dim, wp) {
+                    .Some(bytes) => bytes,
+                    .None => {
+                        // Fail closed on onlyOpCanSetNbt() (e.g. command_block), oversized (> 2 MiB), or unreadable BEs.
+                        update_cut_entry(mut srv, job.gadget_uuid, rel, STATE_AIR)
+                        job.skipped_be_count += 1u32
+                        return
+                    },
+                }
+            } else {
+                Vec.new<u8>()
+            }
             let sname: str = cat.state_name(sid)
             let cleared: bool = marrow.WorldWrite.set_block_flags(
                 job.dim, wp.x, wp.y, wp.z, 0u32,
-                marrow.SET_BLOCK_KNOWN_SHAPE | marrow.SET_BLOCK_SUPPRESS_DROPS | marrow.SET_BLOCK_UPDATE_CLIENTS,
+                marrow.SET_BLOCK_KNOWN_SHAPE | marrow.SET_BLOCK_SUPPRESS_DROPS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SKIP_BE_SIDEEFFECTS,
             )
             if !cleared {
                 update_cut_entry(mut srv, job.gadget_uuid, rel, STATE_AIR)
                 return
             }
+            if srv.world.template_managers.remove(dp) is .Some(_empty_tm) {
+                set_tm_port(dp, false)
+            }
             update_cut_entry(mut srv, job.gadget_uuid, rel, sname)
+            if !te_nbt.is_empty() {
+                put_cut_te(mut srv, job.gadget_uuid, rel, move te_nbt)
+            }
             let _ = place_render_block(mut srv, mut cat, dp, sname, STATE_AIR, job.render_type, false, .None)
         },
     }
@@ -1346,6 +1644,11 @@ pub fn server_tick_all(
     mut srv: ServerState,
     mut cat: BlockCatalog,
 ) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    if !srv.enchant_filter_synced {
+        if sync_enchant_filters() {
+            srv.enchant_filter_synced = true
+        }
+    }
     if srv.ports_need_sync {
         sync_all_tm_ports(mut srv)
         srv.ports_need_sync = false
@@ -1373,14 +1676,21 @@ pub fn server_tick_all(
                 keep.push(move job)
             } else {
                 if job.is_cut_paste {
-                    cleanup_cut_if_empty(mut srv, job.gadget_uuid)
-                    let empty_list: [StatePos; 0] = []
-                    let _ = send_copy_data_to_player(job.player_id, job.gadget_uuid, UUID_NIL, empty_list)
+                    if cleanup_cut_if_empty(mut srv, job.gadget_uuid) {
+                        clear_player_cut_copy_uuid(job.player_id, job.tool_slot, job.gadget_uuid, srv.cfg.energy_max(.CutPaste))
+                    }
+                    match srv.world.copy_map.get_view(job.gadget_uuid) {
+                        .Some(rem) => { let _ = send_copy_data_to_player(job.player_id, job.gadget_uuid, job.build_uuid, rem.view_of()) },
+                        .None => {
+                            let empty_list: [StatePos; 0] = []
+                            let _ = send_copy_data_to_player(job.player_id, job.gadget_uuid, UUID_NIL, empty_list)
+                        },
+                    }
                 } else if job.build_type == .Cut {
                     if job.skipped_be_count > 0u32 {
                         send_system_text(
                             job.player_id,
-                            "Skipped ${job.skipped_be_count} block entity block(s) during cut (kept intact in world; BE NBT relocation pending Marrow core).",
+                            "Skipped ${job.skipped_be_count} protected or oversized block entity block(s) during cut (kept intact in world).",
                         )
                     }
                     if srv.world.copy_map.get_view(job.gadget_uuid) is .Some(list) {
@@ -1484,7 +1794,27 @@ pub fn server_tick_all(
     }
 }
 
-priv fn finalize_render_block(mut cat: BlockCatalog, dp: DimPos, rb: RenderBlockState) needs { marrow.WorldRead, marrow.WorldWrite } {
+/// Drops the Silk Touch item cost of `rb.target_state` at `dp` (used on vanished support or broken `RenderBlock`).
+pub fn drop_render_block_target(
+    mut cat: BlockCatalog,
+    dp: DimPos,
+    tid: u32,
+    target_state: str,
+    pickup_delay: i32,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let drops: Vec<marrow.LootStack> = silk_drops_for_state(mut cat, dp.dim, dpos_block(dp), tid, target_state, 0u32)
+    let center: marrow.Vec3d = marrow.Vec3d { x: dp.x.to_f64() + 0.5f64, y: dp.y.to_f64() + 0.5f64, z: dp.z.to_f64() + 0.5f64 }
+    let i: u64 = 0u64
+    while i < drops.len() {
+        drop_stack_at(dp.dim, center, drops[i].item_hash, drops[i].meta_id, drops[i].count, pickup_delay)
+        i += 1u64
+    }
+}
+
+/// Finalizes a completed `RenderBlock`: verifies `block_can_survive` (dropping items on vanished support),
+/// runs `block_update_shape` (fixing orphaned double-chest halves and fences), places the real block
+/// synchronously, and restores any stored `BlockEntity` NBT via `set_block_entity_nbt`.
+pub fn finalize_render_block(mut cat: BlockCatalog, dp: DimPos, rb: RenderBlockState) needs { marrow.WorldRead, marrow.WorldWrite } {
     let flags: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS
     if is_air_name(rb.target_state) {
         let _ = marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, 0u32, flags)
@@ -1494,14 +1824,28 @@ priv fn finalize_render_block(mut cat: BlockCatalog, dp: DimPos, rb: RenderBlock
         let _ = marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, 0u32, flags)
         return
     }
-    let ok: bool = marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, tid, flags)
-    if !ok {
+    let wp: BlockPos = dpos_block(dp)
+    if rb.te_nbt.is_empty() && !state_can_survive_at(dp.dim, wp, tid) {
         let _ = marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, 0u32, flags)
         if rb.drop_on_break {
-            let ih: u64 = cat.item_for_state(tid)
-            let cnt: u32 = item_count_for_state_name(rb.target_state)
-            let center: marrow.Vec3d = marrow.Vec3d { x: dp.x.to_f64() + 0.5f64, y: dp.y.to_f64() + 0.5f64, z: dp.z.to_f64() + 0.5f64 }
-            drop_stack_at(dp.dim, center, ih, 0u32, cnt, 40i32)
+            drop_render_block_target(mut cat, dp, tid, rb.target_state, 40i32)
+        }
+        return
+    }
+    let adj: u32 = marrow.WorldRead.block_update_shape(dp.dim, dp.x, dp.y, dp.z, tid)
+    let place_id: u32 = if adj != 0u32 && !cat.is_air(adj) { adj } else { tid }
+    let ok: bool = marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, place_id, flags)
+    let placed: bool = ok || marrow.WorldRead.get_block(dp.dim, dp.x, dp.y, dp.z) == place_id
+    if placed {
+        if !rb.te_nbt.is_empty() {
+            let _ = marrow.WorldWrite.set_block_entity_nbt(
+                dp.dim, dp.x, dp.y, dp.z, marrow.BE_NBT_INCLUDE_COMPONENTS, rb.te_nbt.view_of(),
+            )
+        }
+    } else {
+        let _ = marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, 0u32, flags)
+        if rb.drop_on_break {
+            drop_render_block_target(mut cat, dp, tid, rb.target_state, 40i32)
         }
     }
 }
@@ -1528,6 +1872,8 @@ priv fn empty_job() -> BuildJob {
         started_creative: false,
         has_silk_touch: false,
         tool_slot: 0u16,
+        tool_item_hash: 0u64,
+        tool_meta_id: 0u32,
         has_bound: false,
         bound_pos: dpos(0i32, 0i32, 0i32, 0i32),
         bind_dir: DIR_NONE,

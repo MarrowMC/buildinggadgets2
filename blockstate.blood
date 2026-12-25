@@ -291,8 +291,8 @@ priv fn rot_orientation_cw90(v: str) -> str {
     v.clone()
 }
 
-/// Rotates standard vanilla block-state properties 90 degrees clockwise around Y.
-/// (Arbitrary modded/custom `BlockState.rotate` overrides are tracked in `GAP-BG2-04`.)
+/// Rotates standard vanilla block-state properties 90 degrees clockwise around Y (pure offline helper;
+/// live server rotation uses `WorldRead.block_state_transform` via `rotate_structure_cw90_live`).
 pub fn rotate_state_name_cw90(name: str) -> str {
     let (base, props) = parse_state_name(name)
     if props.is_empty() { return base }
@@ -339,7 +339,7 @@ pub fn rotate_state_name_cw90(name: str) -> str {
 
 /// Returns the item count required to place `state_name` for multi-count vanilla states
 /// (double slabs, candles, sea pickles, turtle eggs, pink petals, leaf litter, snow layers).
-/// Full loot-table-backed Silk Touch resolution for arbitrary/modded blocks is tracked in `GAP-BG2-04`.
+/// Used for client-side preview/material-list estimates; authoritative server builds use `WorldWrite.roll_block_loot`.
 pub fn item_count_for_state_name(state_name: str) -> u32 {
     let (base, props) = parse_state_name(state_name)
     let i: u64 = 0u64
@@ -569,6 +569,13 @@ pub fn facts_has_be(f: marrow.BlockFacts) -> bool {
     (f.flags & marrow.BLOCK_ENTITY) != 0u32
 }
 
+/// Returns `true` when `facts` indicates a full, occluding solid cube (safe for neighbor-face culling).
+@budget(max_heap_allocs: 0)
+pub fn facts_is_solid_cube(f: marrow.BlockFacts) -> bool {
+    let mask: u32 = marrow.BLOCK_FULL_CUBE | marrow.BLOCK_OCCLUDES
+    (f.flags & mask) == mask
+}
+
 /// Returns `true` when `state_id` is in `#buildinggadgets2:deny` (with hardcoded check for the
 /// 4 static entries only as defense-in-depth when `Data.tag_has` matches).
 pub fn is_block_denied(mut c: BlockCatalog, state_id: u32) -> bool needs { marrow.WorldRead, marrow.Data } {
@@ -619,12 +626,42 @@ pub fn fluid_kind_of_state(mut c: BlockCatalog, state_id: u32) -> u8 needs { mar
     0u8
 }
 
-/// Returns `true` when water vaporizes on placement in `dim` (vanilla Nether; custom dimensions
-/// with `EnvironmentAttributes.WATER_EVAPORATES` are tracked in `GAP-BG2-04`).
-pub fn dim_evaporates_water(dim: i32) -> bool needs { marrow.WorldRead } {
-    if dim == -1i32 { return true }
-    let name: str = dim_name_str(dim)
-    name == "minecraft:the_nether"
+/// Returns `true` when `state_id` can survive at `(dim, pos)` via `WorldRead.block_can_survive`.
+pub fn state_can_survive_at(dim: i32, pos: BlockPos, state_id: u32) -> bool needs { marrow.WorldRead } {
+    if state_id == 0u32 { return true }
+    let mask: u32 = marrow.WorldRead.block_can_survive(dim, pos.x, pos.y, pos.z, state_id)
+    marrow.block_check_can_survive(mask)
+}
+
+/// Returns `true` when water vaporizes on placement at `(dim, pos)` (`EnvironmentAttributes.WATER_EVAPORATES`).
+pub fn water_evaporates_at(dim: i32, pos: BlockPos, state_id: u32) -> bool needs { marrow.WorldRead } {
+    let mask: u32 = marrow.WorldRead.block_can_survive(dim, pos.x, pos.y, pos.z, state_id)
+    marrow.block_check_water_evaporates(mask)
+}
+
+/// Reads the full uncompressed named-root binary NBT (with components) of a server-side `BlockEntity`.
+/// Returns `.None` when absent, unloaded, oversized (`> 2 MiB`), or `onlyOpCanSetNbt()` (fails closed).
+pub fn read_block_entity_nbt(dim: i32, pos: BlockPos) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    let flags: u32 = marrow.BE_NBT_INCLUDE_COMPONENTS
+    let attempt: u32 = 0u32
+    while attempt < 2u32 {
+        attempt += 1u32
+        let probe: [u8; 0] = []
+        let n: i64 = marrow.WorldRead.block_entity_nbt(dim, pos.x, pos.y, pos.z, flags, mut probe)
+        if n <= 0i64 || n.to_u64() > marrow.BE_NBT_MAX_BYTES {
+            return .None
+        }
+        let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+        let n2: i64 = marrow.WorldRead.block_entity_nbt(dim, pos.x, pos.y, pos.z, flags, mut buf.view_of_mut())
+        if n2 == marrow.BE_NBT_ERR_CHANGED || (n2 > 0i64 && n2 != n) {
+            continue
+        }
+        if n2 != n {
+            return .None
+        }
+        return .Some(move buf)
+    }
+    .None
 }
 
 /// Reads the namespaced dimension ID string (e.g. `"minecraft:overworld"`).

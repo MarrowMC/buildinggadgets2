@@ -1,7 +1,7 @@
 {
   "version": 1,
   "id": "01_full_gameplay_720p",
-  "title": "Building Gadgets 2: Full Working-Slice Gameplay, UI, Audio & Reload (1280x720)",
+  "title": "Building Gadgets 2: Full Parity Gameplay, BE NBT, Clipboard, UI, Audio & Reload (1280x720)",
   "description": "Exercises all 5 gadgets (Survival FE & Creative), 3D previews, RenderBlock animations, undo, anchor, rotate, bound chest, Copy/Paste/Destruction/MaterialList/TemplateManager/Radial GUIs, tooltips, redprint command, beep audio, and save/quit/relaunch persistence.",
   "mods": [
     "buildinggadgets2"
@@ -30,7 +30,10 @@
     "Command failed (result=0): /buildinggadgets2 ",
     "Command failed (result=0): fill ",
     "Command failed (result=0): setblock ",
-    "HOOK_REENTRY_SKIPPED"
+    "HOOK_REENTRY_SKIPPED",
+    "Command failed (result=0): /enchant ",
+    "Command failed (result=0): /setblock ",
+    "Command failed (result=0): /fill "
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
@@ -436,6 +439,49 @@
           8
         ],
         "id": "minecraft:glass"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -7 66 8 minecraft:oak_stairs[facing=north]"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -6 66 9 minecraft:grass_block"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -7 66 9 minecraft:grass_block"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -8 66 9 minecraft:grass_block"
       },
       "phase": "setup"
     },
@@ -1065,34 +1111,6 @@
       "path": "/wait",
       "body": {
         "frames": 2
-      }
-    },
-    {
-      "type": "wait_state",
-      "field": "client.synth_queue_len",
-      "value": 0,
-      "timeout_ms": 8000,
-      "poll_ms": 20
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 3
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 6
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 4
       }
     },
     {
@@ -1984,7 +2002,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 55
+        "ticks": 30
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 25
       }
     },
     {
@@ -2707,18 +2732,42 @@
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "fill_blocks",
-        "min": [
-          10,
-          64,
-          0
-        ],
-        "max": [
-          10,
-          64,
-          0
-        ],
-        "id": "minecraft:gold_block"
+        "type": "cmd",
+        "text": "/execute if block 8 66 9 minecraft:oak_stairs[facing=east] run setblock 9 64 8 minecraft:emerald_block"
+      },
+      "phase": "copy"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        9,
+        64,
+        8
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        7,
+        66,
+        10
+      ],
+      "block": "minecraft:grass_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 10 64 0 minecraft:gold_block"
       },
       "phase": "cut"
     },
@@ -2726,18 +2775,8 @@
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "fill_blocks",
-        "min": [
-          11,
-          64,
-          0
-        ],
-        "max": [
-          11,
-          64,
-          0
-        ],
-        "id": "minecraft:chest"
+        "type": "cmd",
+        "text": "/setblock 11 64 0 minecraft:chest[facing=north]"
       },
       "phase": "cut"
     },
@@ -2745,20 +2784,87 @@
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "fill_blocks",
-        "min": [
-          12,
-          64,
-          0
-        ],
-        "max": [
-          12,
-          64,
-          0
-        ],
-        "id": "minecraft:bedrock"
+        "type": "cmd",
+        "text": "/setblock 12 64 0 minecraft:furnace[facing=north]"
       },
       "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 13 64 0 minecraft:bedrock"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 14 64 0 minecraft:command_block"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace block 11 64 0 container.0 with minecraft:diamond_sword[minecraft:custom_name=\"BG2Relic\",minecraft:enchantments={\"minecraft:sharpness\":5}] 1"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace block 11 64 0 container.1 with minecraft:emerald 17"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace block 12 64 0 container.0 with minecraft:raw_iron 9"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace block 12 64 0 container.2 with minecraft:iron_ingot 5"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
     },
     {
       "method": "POST",
@@ -2841,7 +2947,7 @@
       "body": {
         "type": "teleport",
         "pos": [
-          12.5,
+          14.5,
           64,
           -2.5
         ],
@@ -2932,9 +3038,9 @@
       "body": {
         "type": "teleport",
         "pos": [
-          11.5,
+          12.5,
           64,
-          -4.5
+          -5.5
         ],
         "yaw": 0,
         "pitch": 14,
@@ -2954,13 +3060,6 @@
       "path": "/wait",
       "body": {
         "frames": 6
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 4
       }
     },
     {
@@ -3042,7 +3141,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 35
+        "ticks": 40
       }
     },
     {
@@ -3061,7 +3160,7 @@
         64,
         0
       ],
-      "block": "minecraft:chest"
+      "block": "minecraft:air"
     },
     {
       "type": "block_state",
@@ -3070,7 +3169,50 @@
         64,
         0
       ],
+      "block": "minecraft:air"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        13,
+        64,
+        0
+      ],
       "block": "minecraft:bedrock"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        14,
+        64,
+        0
+      ],
+      "block": "minecraft:command_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if entity @e[type=minecraft:item,x=12,y=64,z=0,distance=..8] run setblock 15 64 0 minecraft:red_wool"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        15,
+        64,
+        0
+      ],
+      "block": "minecraft:air"
     },
     {
       "method": "POST",
@@ -3194,7 +3336,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 35
+        "ticks": 40
       }
     },
     {
@@ -3205,6 +3347,185 @@
         -8
       ],
       "block": "minecraft:gold_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        11,
+        64,
+        -8
+      ],
+      "block": "minecraft:chest"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        12,
+        64,
+        -8
+      ],
+      "block": "minecraft:furnace"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        13,
+        64,
+        -8
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        14,
+        64,
+        -8
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if data block 11 64 -8 {Items:[{Slot:0b,id:\"minecraft:diamond_sword\",count:1,components:{\"minecraft:custom_name\":\"BG2Relic\",\"minecraft:enchantments\":{\"minecraft:sharpness\":5}}}]} run setblock 15 64 -8 minecraft:emerald_block"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if data block 11 64 -8 {Items:[{Slot:1b,id:\"minecraft:emerald\",count:17}]} run setblock 16 64 -8 minecraft:emerald_block"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if data block 12 64 -8 {Items:[{Slot:0b,id:\"minecraft:raw_iron\",count:9},{Slot:2b,id:\"minecraft:iron_ingot\",count:5}]} run setblock 17 64 -8 minecraft:emerald_block"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        15,
+        64,
+        -8
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        16,
+        64,
+        -8
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        17,
+        64,
+        -8
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          10.5,
+          64,
+          -18
+        ],
+        "yaw": 0,
+        "pitch": 20,
+        "dim": 0
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "cut"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 30
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        10,
+        64,
+        -14
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        11,
+        64,
+        -14
+      ],
+      "block": "minecraft:air"
     },
     {
       "method": "POST",
@@ -3982,6 +4303,201 @@
       "method": "POST",
       "path": "/act",
       "body": {
+        "type": "key",
+        "key": "ShiftLeft",
+        "action": "down"
+      },
+      "phase": "tm"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 311,
+        "y": 149,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "tm"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "ShiftLeft",
+        "action": "up"
+      },
+      "phase": "tm"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "ShiftLeft",
+        "action": "down"
+      },
+      "phase": "tm"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 293,
+        "y": 247,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "tm"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "ShiftLeft",
+        "action": "up"
+      },
+      "phase": "tm"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 260,
+        "y": 153,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "tm"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 10,
+        "y": 10,
+        "space": "gui"
+      },
+      "phase": "tm"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "22_tm_clipboard_paste_720p.png",
+      "phase": "tm"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "22_tm_clipboard_paste_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
         "type": "click",
         "x": 405,
         "y": 109,
@@ -4042,6 +4558,419 @@
       "value": null,
       "timeout_ms": 8000,
       "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 16 64 0 minecraft:gold_block"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 17 64 0 minecraft:chest[facing=north]"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace block 17 64 0 container.0 with minecraft:nether_star 3"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 5
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyG",
+        "action": "tap"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 198,
+        "y": 166,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          16.5,
+          64,
+          -2.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          17.5,
+          64,
+          -2.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "ShiftLeft",
+        "action": "down"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "ShiftLeft",
+        "action": "up"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyG",
+        "action": "tap"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 334,
+        "y": 224,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 35
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        16,
+        64,
+        0
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        17,
+        64,
+        0
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyG",
+        "action": "tap"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 442,
+        "y": 166,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "cut_reload"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
     },
     {
       "method": "POST",
@@ -4301,6 +5230,122 @@
       "value": null,
       "timeout_ms": 8000,
       "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 5
+      },
+      "phase": "reload"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          16.5,
+          64,
+          -18
+        ],
+        "yaw": 0,
+        "pitch": 20,
+        "dim": 0
+      },
+      "phase": "reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 5
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 35
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        16,
+        64,
+        -14
+      ],
+      "block": "minecraft:gold_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        17,
+        64,
+        -14
+      ],
+      "block": "minecraft:chest"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if data block 17 64 -14 {Items:[{Slot:0b,id:\"minecraft:nether_star\",count:3}]} run setblock 18 64 -14 minecraft:emerald_block"
+      },
+      "phase": "reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        18,
+        64,
+        -14
+      ],
+      "block": "minecraft:emerald_block"
     }
   ],
   "assertions": [
