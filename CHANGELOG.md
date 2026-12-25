@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- Standalone builds and registry packs now automatically bundle common `#c:*` tags so all 6 crafting recipes work out of the box without passing `--include-c-tags`.
+
+### Packaging & Recipes
+
+#### Bug fixes
+
+- Added `include_c_tags: true` to `marrow.blood` so standalone `marrow fuse` and registry `.clot` builds include the 320 `c:*` tags referenced by the Building, Exchanging, Copy Paste, Cut Paste, Destruction, and Template Manager shaped recipes (`#c:ingots/iron`, `#c:dusts/redstone`, `#c:gems/lapis`, `#c:gems/diamond`, `#c:gems/emerald`, `#c:ender_pearls`).
+
 ## 2026-12-26 v0.0.1
 
 ### Highlights
