@@ -4611,6 +4611,13 @@
     },
     {
       "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
       "path": "/act",
       "body": {
         "type": "key",
