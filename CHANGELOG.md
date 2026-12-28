@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-28 v0.0.3
+
+### Highlights
+
+- Gadgets take and return a full bucket when they are bound to a tank. Before, they used only 1/81 of a bucket. ([#9](https://github.com/MarrowMC/buildinggadgets2/pull/9))
+
+**Full Changelog**: https://github.com/MarrowMC/buildinggadgets2/compare/v0.0.2...v0.0.3
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights
