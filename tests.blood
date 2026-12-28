@@ -1359,3 +1359,38 @@ test "simhost_block_scene_and_all_six_render_types" {
     }
     marrow.sim_close(move sim)
 }
+
+test "issue_8_portbus_fluid_source_uses_81000_units_per_bucket" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let tp: DimPos = dpos(0i32, 2i32, 64i32, 0i32)
+    let water: u64 = fluid_resource_hash(FLUID_WATER)
+    let bucket: i64 = resource.FLUID_UNITS_PER_BUCKET
+    assert bucket == 81_000i64
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.port_register(0i32, 2i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, bucket + 40i64)
+        // 1,000 units and 80,999 units are both less than 1 bucket -> cannot extract a source block.
+        assert marrow.WorldWrite.port_insert(0i32, 2i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 1000i64, false) == 1000i64
+        assert !remove_fluid_source(1u32, FLUID_WATER, true, true, tp, prim.FACE_NONE)
+        assert marrow.WorldWrite.port_insert(0i32, 2i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 79_999i64, false) == 79_999i64
+        assert !remove_fluid_source(1u32, FLUID_WATER, false, true, tp, prim.FACE_NONE)
+
+        // Add 41 units -> 81,040 total: simulate succeeds without draining; real extract leaves exact 40.
+        assert marrow.WorldWrite.port_insert(0i32, 2i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 41i64, false) == 41i64
+        assert remove_fluid_source(1u32, FLUID_WATER, true, true, tp, prim.FACE_NONE)
+        assert marrow.WorldWrite.port_extract(0i32, 2i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 200_000i64, true) == 81_040i64
+        assert remove_fluid_source(1u32, FLUID_WATER, false, true, tp, prim.FACE_NONE)
+        assert marrow.WorldWrite.port_extract(0i32, 2i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 200_000i64, true) == 40i64
+
+        // give_fluid_source inserts exact 81,000 units (40 + 81,000 = 81,040).
+        give_fluid_source(1u32, FLUID_WATER, true, tp, prim.FACE_NONE)
+        assert marrow.WorldWrite.port_extract(0i32, 2i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 200_000i64, true) == 81_040i64
+
+        // With only 80,999 units of free space, give_fluid_source does not partially insert into the port.
+        assert marrow.WorldWrite.port_extract(0i32, 2i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 80_999i64, false) == 80_999i64
+        give_fluid_source(1u32, FLUID_WATER, true, tp, prim.FACE_NONE)
+        assert marrow.WorldWrite.port_extract(0i32, 2i32, 64i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 200_000i64, true) == 41i64
+    }
+    marrow.sim_close(move sim)
+}

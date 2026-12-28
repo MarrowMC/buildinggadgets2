@@ -431,7 +431,7 @@ pub fn give_item_to_player(
     }
 }
 
-/// Checks or consumes 1,000 mB (1 source block) of `fluid_kind` from a bound `PORT_DOMAIN_FLUID`
+/// Checks or consumes 1 bucket (`resource.FLUID_UNITS_PER_BUCKET` = 81,000 units, 1 source block) of `fluid_kind` from a bound `PORT_DOMAIN_FLUID`
 /// endpoint or a filled bucket (`water_bucket` / `lava_bucket` -> returns empty `bucket`).
 pub fn remove_fluid_source(
     player_id: u32,
@@ -448,17 +448,24 @@ pub fn remove_fluid_source(
         && within_world_border(bound_pos.dim, bound_pos.x, bound_pos.z)
         && marrow.WorldRead.player_may_interact(player_id, bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z) {
         let face: u8 = if bind_dir < 6u8 { bind_dir } else { prim.FACE_NONE }
+        let bucket: i64 = resource.FLUID_UNITS_PER_BUCKET
         let can: i64 = marrow.WorldWrite.port_extract(
             bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z, face,
-            marrow.PORT_DOMAIN_FLUID, fh, 0u32, 1000i64, true,
+            marrow.PORT_DOMAIN_FLUID, fh, 0u32, bucket, true,
         )
-        if can == 1000i64 {
+        if can == bucket {
             if simulate { return true }
             let got: i64 = marrow.WorldWrite.port_extract(
                 bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z, face,
-                marrow.PORT_DOMAIN_FLUID, fh, 0u32, 1000i64, false,
+                marrow.PORT_DOMAIN_FLUID, fh, 0u32, bucket, false,
             )
-            if got == 1000i64 { return true }
+            if got == bucket { return true }
+            if got > 0i64 {
+                let _ = marrow.WorldWrite.port_insert(
+                    bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z, face,
+                    marrow.PORT_DOMAIN_FLUID, fh, 0u32, got, false,
+                )
+            }
         }
     }
     if !remove_items_for_build(player_id, bh, 1u32, simulate, has_bound, bound_pos, bind_dir) {
@@ -470,7 +477,7 @@ pub fn remove_fluid_source(
     true
 }
 
-/// Returns 1,000 mB (1 source block) of `fluid_kind` into a bound `PORT_DOMAIN_FLUID` endpoint
+/// Returns 1 bucket (`resource.FLUID_UNITS_PER_BUCKET` = 81,000 units, 1 source block) of `fluid_kind` into a bound `PORT_DOMAIN_FLUID` endpoint
 /// or an empty bucket in the bound/player inventory (voids if no receptacle, matching upstream).
 pub fn give_fluid_source(
     player_id: u32,
@@ -486,14 +493,15 @@ pub fn give_fluid_source(
         && within_world_border(bound_pos.dim, bound_pos.x, bound_pos.z)
         && marrow.WorldRead.player_may_interact(player_id, bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z) {
         let face: u8 = if bind_dir < 6u8 { bind_dir } else { prim.FACE_NONE }
+        let bucket: i64 = resource.FLUID_UNITS_PER_BUCKET
         let can: i64 = marrow.WorldWrite.port_insert(
             bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z, face,
-            marrow.PORT_DOMAIN_FLUID, fh, 0u32, 1000i64, true,
+            marrow.PORT_DOMAIN_FLUID, fh, 0u32, bucket, true,
         )
-        if can == 1000i64 {
+        if can == bucket {
             let _ = marrow.WorldWrite.port_insert(
                 bound_pos.dim, bound_pos.x, bound_pos.y, bound_pos.z, face,
-                marrow.PORT_DOMAIN_FLUID, fh, 0u32, 1000i64, false,
+                marrow.PORT_DOMAIN_FLUID, fh, 0u32, bucket, false,
             )
             return
         }
