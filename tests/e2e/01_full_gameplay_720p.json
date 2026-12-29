@@ -1030,10 +1030,61 @@
       "path": "/act",
       "body": {
         "type": "key",
-        "key": "KeyH",
+        "key": "KeyG",
         "action": "tap"
       },
       "phase": "build"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 262,
+        "y": 276,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "build"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "build"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
     },
     {
       "method": "POST",

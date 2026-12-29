@@ -53,7 +53,7 @@ Status legend: `done` = implemented and verified (unit/`SimHost` + live Minecraf
 | --- | --- | --- |
 | `range` (`1..=15`) | `done` | Slider with `-`/`+` and `R` keybind; server-validated. |
 | `fuzzy`, `connected_area`, `raytrace_fluid`, `place_on_top`, `paste_replace`, `affect_tiles`, `bind` | `done` | All 7 `ToggleableSettings`; `paste_replace` defaults `true` on Cut Paste. |
-| `anchor` (`anchor_pos`, `anchor_side`, `anchor_list`) | `done` | `H` keybind and GUI button; cleared after build/exchange/destroy/cut-paste. |
+| `anchor` (`anchor_pos`, `anchor_side`, `anchor_list`) | `done` | Rebindable keybind (unbound by default to avoid colliding with Accessories' `H`) and `G` menu button; cleared after build/exchange/destroy/cut-paste. |
 | `rotate` (90 deg CW) | `done` | Collision-free position and `TagPos` rotation plus `WorldRead.block_state_transform` (`BLOCK_ROT_CW_90`, `BLOCK_MIRROR_NONE`) for all vanilla and modded `BlockState.rotate` overrides. |
 | `undo` (10-entry stack per gadget) | `done` | Building/CopyPaste (checks state still matches + `paid_survival` anti-dupe), Exchanging (re-swaps from inventory), Destruction (free single-use restore), unloaded-chunk & cross-dim checks. |
 | `bind` to inventory (same-dim & cross-dim) | `done` | Vanilla containers (`storage_transfer_ex`, double chests, sided, rejects locked & unopened loot) and Marrow `PortBus` (`storagedrawers`, `tomsstorage`, etc.); checks loaded, world border, `player_may_interact`. |
@@ -94,7 +94,7 @@ Status legend: `done` = implemented and verified (unit/`SimHost` + live Minecraf
 | Block loot tables | 2 / 2 | `done` | `render_block` (empty), `template_manager` (drops self). |
 | Tags | 3 / 3 | `done` | `buildinggadgets2:deny` (block), `c:relocation_not_supported` (block), `minecraft:enchantable/mining_loot` (item). |
 | Commands | 1 root (3 subs) | `done` | `/buildinggadgets2 redprints list` (perm 0), `remove <name>` (perm 3), `give <name> <targets>` (perm 3). |
-| Keybinds | 4 / 4 | `done` | `settings_menu` (`G`), `undo` (`U`), `anchor` (`H`), `range` (`R`) under `buildinggadgets2:main`. |
+| Keybinds | 4 / 4 | `done` | `settings_menu` (`G`), `undo` (`U`), `anchor` (unbound by default; upstream uses `H`, changed to avoid colliding with Accessories' `H`), `range` (`R`) under `buildinggadgets2:main`. |
 | Sounds | 1 / 1 | `done` | `buildinggadgets2:beep` (`beep.ogg`, `sounds.json`). |
 | Config entries | 11 / 11 | `done` | `general.rayTraceRange` (`32`, `1..64`) + 5 gadgets' `maxPower` and `baseCost`. |
 | Locales | 5 / 5 | `done` | `en_us`, `fr_fr`, `ja_jp`, `tr_tr`, `zh_cn` (0 em dashes). |

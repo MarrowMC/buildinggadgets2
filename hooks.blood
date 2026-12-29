@@ -650,7 +650,7 @@ pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
     marrow.state_release<std.Box<LiveState>>(move lease)
 }
 
-/// Client tick hook: polls keybinds (`G`, `U`, `H`, `R`), advances client `RenderBlock` timers,
+/// Client tick hook: polls keybinds (`G`, `U`, `anchor`, `R`), advances client `RenderBlock` timers,
 /// handles hold-vs-tap `G`, syncs host screen close, and sends deferred `RequestCopyData`.
 pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.WorldRead, marrow.Net } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }

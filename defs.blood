@@ -60,7 +60,7 @@ pub const KB_SETTINGS_MENU: str = "settings_menu"
 /// Keybind path for undoing the last gadget operation (default `U` = 85).
 pub const KB_UNDO: str = "undo"
 
-/// Keybind path for toggling the gadget anchor (default `H` = 72).
+/// Keybind path for toggling the gadget anchor (default unbound = 0 to avoid conflicting with Accessories' `H`).
 pub const KB_ANCHOR: str = "anchor"
 
 /// Keybind path for cycling gadget range `1..=15` (default `R` = 82).
@@ -72,8 +72,8 @@ pub const KEY_DEFAULT_SETTINGS: u16 = 71u16
 /// Default GLFW key code for `undo` (`U`).
 pub const KEY_DEFAULT_UNDO: u16 = 85u16
 
-/// Default GLFW key code for `anchor` (`H`).
-pub const KEY_DEFAULT_ANCHOR: u16 = 72u16
+/// Default GLFW key code for `anchor` (`0` = unbound; avoids colliding with Accessories' default `H`).
+pub const KEY_DEFAULT_ANCHOR: u16 = 0u16
 
 /// Default GLFW key code for `range` (`R`).
 pub const KEY_DEFAULT_RANGE: u16 = 82u16
@@ -1158,7 +1158,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         flags: 0u32,
     })
 
-    // 4 keybinds (G, U, H, R).
+    // 4 keybinds (G, U, unbound Anchor, R).
     add_kb(mut pack, KB_SETTINGS_MENU, KEY_DEFAULT_SETTINGS)
     add_kb(mut pack, KB_UNDO, KEY_DEFAULT_UNDO)
     add_kb(mut pack, KB_ANCHOR, KEY_DEFAULT_ANCHOR)
