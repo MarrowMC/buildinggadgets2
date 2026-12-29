@@ -1394,3 +1394,27 @@ test "issue_8_portbus_fluid_source_uses_81000_units_per_bucket" {
     }
     marrow.sim_close(move sim)
 }
+
+test "issue_11_anchor_keybind_defaults_unbound" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let .Ok { value: raw } = content.ContentPackBuilder.finish_checked(move b) else {
+        assert false
+        return
+    }
+    let .Some(kb_anchor) = content.find_keybind(raw.view_of(), keybind_hash(KB_ANCHOR)) else {
+        assert false
+        return
+    }
+    assert kb_anchor.default_key == 0u16
+    assert kb_anchor.mod_mask == 0u16
+    assert kb_anchor.context == content.KEYCTX_INGAME
+    assert kb_anchor.key_type == content.KEYTYPE_KEYBOARD
+
+    let .Some(kb_menu) = content.find_keybind(raw.view_of(), keybind_hash(KB_SETTINGS_MENU)) else { assert false; return }
+    let .Some(kb_undo) = content.find_keybind(raw.view_of(), keybind_hash(KB_UNDO)) else { assert false; return }
+    let .Some(kb_range) = content.find_keybind(raw.view_of(), keybind_hash(KB_RANGE)) else { assert false; return }
+    assert kb_menu.default_key == 71u16
+    assert kb_undo.default_key == 85u16
+    assert kb_range.default_key == 82u16
+}

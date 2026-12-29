@@ -23,7 +23,7 @@ All **59 / 59** applicable upstream features are implemented and verified live o
 - **Textured 3D Previews:** Translucent, biome-tinted in-world ghost previews (up to `100,000` blocks via retained `Gpu.block_scene_*` for Copy/Cut Paste) and an interactive orbit/pan/zoom 3D `Ui.block_scene` preview inside the Template Manager.
 - **Clipboard Import & Export (up to 2 MiB):** Template Manager `Copy` and `Paste` support BG2 JSON/SNBT and legacy BG1 base64/gzip NBT templates with decompression-bomb guards and server-side deny-list sanitization.
 - **7 Screens (native Minecraft `kit_vanilla` pixel-art UI):** Mode & Settings menu, Destruction, Copy/Cut Adjust Selection, Paste Adjust Placement, Material List (6 sort modes), Template Manager, and Config (`OPEN_CONFIG`).
-- **4 Keybinds:** `G` Settings Menu (tap-to-toggle or hold-to-close), `U` Undo, `H` Anchor, `R` Cycle Range (`1..15`).
+- **4 Keybinds:** `G` Settings Menu (tap-to-toggle or hold-to-close), `U` Undo, Anchor (unbound by default to avoid colliding with Accessories' default `H` keybind; toggle from the `G` menu or bind in **Options -> Controls -> Key Binds -> Building Gadgets 2**, or `key_key.buildinggadgets2.anchor` in `options.txt`), `R` Cycle Range (`1..15`).
 - **Commands:** `/buildinggadgets2 redprints list` (all players), `remove <name>` (admin level 3), `give <name> <targets>` (admin level 3).
 - **6 Shaped Recipes, 6 Advancements, 2 Loot Tables, 3 Tags, 1 Sound (`beep`), 5 Locales** (`en_us`, `fr_fr`, `ja_jp`, `tr_tr`, `zh_cn`).
 
